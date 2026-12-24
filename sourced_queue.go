@@ -135,8 +135,8 @@ func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*So
 	}
 
 	if sq.hooks.CommitFailed != nil {
-		sq.scheduler.OnFailureHook = func(ctx context.Context, qj queueJob[T]) {
-			sq.hooks.CommitFailed(ctx, qj.item, qj.lastErr, qj.attempts)
+		sq.scheduler.OnFailureHook = func(ctx context.Context, qj queueJob[T], err error) {
+			sq.hooks.CommitFailed(ctx, qj.item, err, qj.attempts+1)
 		}
 	}
 
@@ -215,7 +215,8 @@ func (sq *SourcedQueue[T]) WithRateLimit(items int, interval time.Duration) *Sou
 
 func (sq *SourcedQueue[T]) WithBackoff(b func(int) time.Duration) *SourcedQueue[T] {
 	sq.scheduler.OnBackoffHook = func(qj queueJob[T], ctx context.Context) {
-		backoff := b(qj.attempts)
+		// attempts is incremented only when the job is re-enqueued
+		backoff := b(qj.attempts + 1)
 		if backoff > 0 {
 			select {
 			case <-time.After(backoff):

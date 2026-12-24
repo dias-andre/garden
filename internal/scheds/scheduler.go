@@ -28,7 +28,7 @@ type Scheduler[T any] struct {
 	UseRateLimit bool
 	Limiter      *lib.RateLimiter
 
-	OnFailureHook func(context.Context, T)
+	OnFailureHook func(context.Context, T, error)
 	OnSuccessHook func(context.Context, T)
 	OnBackoffHook func(T, context.Context)
 	MaxRetries    int
@@ -47,9 +47,9 @@ func (s *Scheduler[T]) onSuccess(j T) {
 	s.pendingJobs.Add(-1)
 }
 
-func (s *Scheduler[T]) onFailure(j T) {
+func (s *Scheduler[T]) onFailure(j T, err error) {
 	if s.OnFailureHook != nil {
-		s.OnFailureHook(s.ctx, j)
+		s.OnFailureHook(s.ctx, j, err)
 	}
 	s.pendingJobs.Add(-1)
 }
@@ -69,11 +69,12 @@ func (s *Scheduler[T]) processJob(job T) {
 		if ok && source.CanRetry(job, err) {
 			s.handleBackoff(job)
 			if retryErr := source.EnqueueRetry(s.ctx, job, err); retryErr != nil {
-				s.onFailure(job)
+				s.onFailure(job, retryErr)
 			}
 			return
 		}
-		s.onFailure(job)
+		s.onFailure(job, err)
+		return
 	}
 	s.onSuccess(job)
 }
