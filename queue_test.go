@@ -136,6 +136,7 @@ func TestQueue_RateLimit(t *testing.T) {
 
 func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 	var deadletter []int
+	var retries int
 	processedMap := make(map[int]int)
 
 	var mu sync.Mutex
@@ -151,7 +152,8 @@ func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 		WithBackoff(func(_ int) time.Duration {
 			return 500 * time.Millisecond
 		}).
-		OnDeadLetter(func(item int, err error, attempts int) {
+		OnDeadLetter(func(item int, err error, n int) {
+			retries = n
 			deadletter = append(deadletter, item)
 		})
 
@@ -190,10 +192,143 @@ func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 		}
 	}
 
+	if retries != 2 {
+		t.Errorf("OnDeadLetter got %d retries, want 2", retries)
+	}
+
 	if len(deadletter) != 1 {
 		t.Errorf("expected 1 item in dead letter, got %d", len(deadletter))
 	}
 	if len(deadletter) > 0 && deadletter[0] != 2 {
 		t.Errorf("expected item 2 in dead letter, got %v", deadletter)
+	}
+}
+
+func TestQueue_DrainAfterRejectedPush(t *testing.T) {
+	release := make(chan struct{})
+	q := garden.NewQueue(func(int) error { <-release; return nil }, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	q.Serve(ctx)
+	_ = q.Push(1)
+
+	drained := make(chan error, 1)
+	go func() { drained <- q.DrainAndShutdown(ctx) }()
+	time.Sleep(50 * time.Millisecond) // let the drain start
+
+	if err := q.Push(2); !errors.Is(err, garden.ErrQueueDraining) {
+		t.Errorf("push err=%v, want ErrQueueDraining", err)
+	}
+	close(release)
+	if err := <-drained; err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+}
+
+func TestQueue_DrainAfterPop(t *testing.T) {
+	q := garden.NewQueue(func(int) error { return nil }, 1)
+	_ = q.Push(1)
+	if _, ok := q.Pop(); !ok {
+		t.Fatal("expected an item")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	q.Serve(ctx)
+	if err := q.DrainAndShutdown(ctx); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+}
+
+func TestQueue_Stop(t *testing.T) {
+	expired, cancelExpired := context.WithCancel(context.Background())
+	cancelExpired()
+
+	for _, tc := range []struct {
+		name      string
+		rateLimit bool
+		stop      func(*testing.T, *garden.Queue[int], context.CancelFunc)
+	}{
+		{name: "close", stop: func(_ *testing.T, q *garden.Queue[int], _ context.CancelFunc) {
+			q.Close()
+		}},
+		{name: "serve context cancelled", stop: func(_ *testing.T, _ *garden.Queue[int], cancel context.CancelFunc) {
+			cancel()
+		}},
+		{name: "drain timeout", stop: func(t *testing.T, q *garden.Queue[int], _ context.CancelFunc) {
+			if err := q.DrainAndShutdown(expired); !errors.Is(err, context.Canceled) {
+				t.Errorf("drain err=%v", err)
+			}
+		}},
+		{name: "cancelled while rate limited", rateLimit: true, stop: func(_ *testing.T, _ *garden.Queue[int], cancel context.CancelFunc) {
+			cancel()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 10)
+			release := make(chan struct{})
+			var runs atomic.Int64
+			q := garden.NewQueue(func(int) error {
+				runs.Add(1)
+				started <- struct{}{}
+				<-release
+				return nil
+			}, 1)
+			if tc.rateLimit {
+				q.WithRateLimit(1, time.Hour)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			q.Serve(ctx)
+			for i := range 5 {
+				_ = q.Push(i)
+			}
+			<-started
+
+			tc.stop(t, q, cancel)
+			if err := q.Push(99); !errors.Is(err, garden.ErrQueueClosed) {
+				t.Errorf("push err=%v, want ErrQueueClosed", err)
+			}
+			close(release)
+
+			waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelWait()
+			if err := q.Shutdown(waitCtx); err != nil {
+				t.Fatalf("shutdown err: %v", err)
+			}
+			if runs.Load() != 1 {
+				t.Errorf("runs=%d, want 1", runs.Load())
+			}
+		})
+	}
+}
+
+func TestQueue_ShutdownDuringBackoff(t *testing.T) {
+	backingOff := make(chan struct{})
+	var deadLetters atomic.Int64
+	q := garden.NewQueue(func(int) error { return errors.New("boom") }, 1).
+		WithRetries(1).
+		WithBackoff(func(int) time.Duration {
+			close(backingOff)
+			return time.Hour
+		}).
+		OnDeadLetter(func(int, error, int) { deadLetters.Add(1) })
+	q.Serve(t.Context())
+	_ = q.Push(1)
+	<-backingOff
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := q.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+	if deadLetters.Load() != 0 {
+		t.Error("a discarded item was sent to the dead letter handler")
+	}
+}
+
+func TestQueue_ShutdownWithoutServe(t *testing.T) {
+	q := garden.NewQueue(func(int) error { return nil }, 1)
+	if err := q.DrainAndShutdown(t.Context()); err != nil {
+		t.Fatalf("shutdown err: %v", err)
 	}
 }

@@ -48,7 +48,7 @@ func main() {
   _ = q.Push(fmt.Sprintf("job-%d", i))
  }
 
- if err := q.Shutdown(ctx); err != nil {
+ if err := q.DrainAndShutdown(ctx); err != nil {
   fmt.Println("shutdown failed:", err)
  }
  fmt.Println("all done")
@@ -66,8 +66,8 @@ q := garden.NewQueue(sendEmail, 4). // sendEmail(item Email) error
  WithBackoff(func(attempt int) time.Duration {
   return time.Duration(1<<attempt) * time.Second // 1s, 2s, 4s
  }).
- OnDeadLetter(func(item Email, err error, attempts int) {
-  log.Printf("email %q failed after %d attempts: %v", item.Subject, attempts, err)
+ OnDeadLetter(func(item Email, err error, retries int) {
+  log.Printf("email %q failed after %d retries: %v", item.Subject, retries, err)
  })
 ```
 
@@ -111,7 +111,7 @@ Push(item)                Pop()                dispatchedItems            worker
 If you want to understand *why* each piece exists -- the choice of `sync.Cond` over a
 plain channel, the retry counting semantics, how the drain knows when it is truly
 finished -- there is a line-by-line code walkthrough in
-[docs/walkthrough.md](docs/walkthrough.md). It mirrors `garden.go` from the public API
+[docs/walkthrough.md](docs/walkthrough.md). It mirrors `queue.go` from the public API
 down to the concurrency primitives.
 
 ### Stage 1: the slice buffer
@@ -199,7 +199,7 @@ func processJob(job queueJob) {
         case <-q.internalCtx.Done():
             return
         }
-        q.pushJob(job) // re-queue for another try
+        q.retryJob(job) // re-queue for another try
         return
     }
     q.onDeadLetterFn(job.item, err, job.attempts) // give up and report
@@ -208,18 +208,17 @@ func processJob(job queueJob) {
 
 Re-queueing is what makes retries work without any extra machinery: the job goes
 through the exact same pipeline as a freshly pushed item, so it is naturally processed
-by whichever worker finishes next. The `Push`-during-`Close` guard is skipped for
-internal re-pushes, so a drain that is still running keeps retrying in-flight work. The
+by whichever worker finishes next. The draining guard is skipped for internal
+re-pushes, so a drain that is still running keeps retrying in-flight work. The
 backoff sleep is also interrupted by shutdown, so a hard close never waits out a long
 delay.
 
 ### Graceful shutdown
 
-When the context passed to `Serve` is cancelled, a background goroutine calls `Close()`
-on the queue. This sets a `closed` flag, broadcasts to all blocked `Pop()` calls, and
-cancels the queue's internal context (which also aborts any sleeping backoff or
-rate-limit wait). The dispatcher sees the queue is closed, finishes sending any
-remaining items, closes the channel, and the workers drain whatever is left.
+When the context passed to `Serve` is cancelled, the queue calls `Close()` on itself.
+This sets a `closed` flag, broadcasts to all blocked `Pop()` calls, and cancels the
+queue's internal context (which also aborts any sleeping backoff or rate-limit wait).
+Running items finish, and the ones not yet started are discarded.
 
 There are two ways to stop a running queue:
 
@@ -232,16 +231,19 @@ There are two ways to stop a running queue:
   dispatcher tell "empty buffer" from "empty buffer with retries still to be re-queued".
   If the deadline expires, it forces a `Close()` and returns the error.
 
+To process everything before stopping, call `DrainAndShutdown` without cancelling the
+`Serve` context first. Its own context bounds how long the drain may take:
+
 ```go
-ctx, cancel := context.WithCancel(context.Background())
-q.Serve(ctx)
+q.Serve(context.Background())
 
 // push some items...
 _ = q.Push("work-1")
 _ = q.Push("work-2")
 
-cancel()                             // signal shutdown
-if err := q.DrainAndShutdown(context.Background()); err != nil {
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := q.DrainAndShutdown(ctx); err != nil {
     log.Println("drain failed:", err)
 }
 ```
@@ -267,7 +269,8 @@ and returns the `time.Duration` to sleep. Defaults to no delay.
 ### `(*Queue).OnDeadLetter(dt DeadLetterFn[T]) *Queue[T]`
 
 Sets the handler called when an item exhausts all retries. `DeadLetterFn` receives the
-item, the last error, and the total number of attempts. No-op by default.
+item, the last error, and the number of retries made (`0` if the item ran only once).
+No-op by default.
 
 ### `(*Queue).WithRateLimit(items int, interval time.Duration) *Queue[T]`
 
@@ -283,7 +286,8 @@ blocks.
 ### `Pop() (T, bool)`
 
 Removes and returns the next item from the queue. Blocks until an item is available or
-the queue is closed/draining. Returns `(zero, false)` when no items remain.
+the queue is closed/draining. Returns `(zero, false)` when the queue is closed or no items
+remain.
 
 ### `Serve(ctx context.Context)`
 
@@ -320,8 +324,9 @@ error is silently dropped if no handler is set). Without retries, the dead-lette
 runs immediately on the first failure.
 
 **Q: How many times will a job be attempted with `WithRetries(3)`?**
-Four: the initial attempt plus three retries. The retry count passed to `WithBackoff` and
-`OnDeadLetter` starts at `1` for the first attempt after the initial failure.
+Four: the initial attempt plus three retries. `WithBackoff` receives the number of the
+retry about to run, starting at `1`, and `OnDeadLetter` receives the number of retries
+made, here `3`.
 
 **Q: Can I rate limit the workers?**
 Yes, with `WithRateLimit(items, interval)`. It raises a global cap -- no more than
@@ -331,7 +336,7 @@ limiter is a token bucket and is cancellation-aware.
 **Q: What is the channel capacity and can I change it?**
 The dispatch channel has a fixed capacity of 100. This is hardcoded. For a garden-sized
 tool, 100 items in flight is more than enough. If you need a different value, it would
-be a one-line change in `garden.go`.
+be a one-line change in `queue.go`.
 
 **Q: Is this safe for concurrent use?**
 Yes. `Push` is safe to call from multiple goroutines. `Serve`, `Shutdown`, and
@@ -346,27 +351,14 @@ You get an error wrapping `ErrQueueClosed`.
 
 ## Tests
 
-There are five tests in `queue_test.go` covering the main behaviors:
+The tests in `queue_test.go` cover:
 
-**TestQueue_PushPop** -- Verifies basic FIFO semantics. Pushes three items, pops the
-first one, checks that it comes out in order. Simple sanity check.
-
-**TestQueue_NoDuplicateProcessing** -- Pushes 10,000 items to a pool of 8 workers. Every
-item is tracked in a map with a mutex, and the test asserts each item was processed
-exactly once. This validates that the fan-out dispatch does not duplicate or skip work,
-even under heavy load.
-
-**TestQueue_GracefulShutdown** -- Pushes 50 items, lets them process for a bit, then
-cancels the context and calls Shutdown. Asserts that Shutdown returns within 2 seconds,
-which catches goroutine leaks or deadlocks.
-
-**TestQueue_RateLimit** -- Pushes 20 items to 5 workers limited to 10 per second and
-asserts the run takes at least 1 second and every item is processed, verifying the global
-rate cap.
-
-**TestQueue_RetryBackoffDeadLetter** -- Pushes a mix of items, some of which always fail,
-with retries, backoff, and a dead-letter handler. Asserts failed items are attempted the
-expected number of times and land in the dead-letter sink exactly once.
+- FIFO order and exactly-once processing under load;
+- retries, backoff and the dead-letter handler;
+- the global rate limit;
+- stopping through `Close`, context cancellation and drain timeout, including during a
+  backoff or a rate-limit wait;
+- drains after a rejected `Push` or a `Pop`, and without `Serve`.
 
 Run the tests with:
 
