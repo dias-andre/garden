@@ -197,3 +197,38 @@ func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 		t.Errorf("expected item 2 in dead letter, got %v", deadletter)
 	}
 }
+
+func TestQueue_DrainAfterRejectedPush(t *testing.T) {
+	release := make(chan struct{})
+	q := garden.NewQueue(func(int) error { <-release; return nil }, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	q.Serve(ctx)
+	_ = q.Push(1)
+
+	drained := make(chan error, 1)
+	go func() { drained <- q.DrainAndShutdown(ctx) }()
+	time.Sleep(50 * time.Millisecond) // let the drain start
+
+	if err := q.Push(2); !errors.Is(err, garden.ErrQueueDraining) {
+		t.Errorf("push err=%v, want ErrQueueDraining", err)
+	}
+	close(release)
+	if err := <-drained; err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+}
+
+func TestQueue_DrainAfterPop(t *testing.T) {
+	q := garden.NewQueue(func(int) error { return nil }, 1)
+	_ = q.Push(1)
+	if _, ok := q.Pop(); !ok {
+		t.Fatal("expected an item")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	q.Serve(ctx)
+	if err := q.DrainAndShutdown(ctx); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+}

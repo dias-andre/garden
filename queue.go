@@ -82,17 +82,14 @@ func (q *Queue[T]) pushJobInternal(j queueJob[T]) error {
 		return ErrQueueDraining
 	}
 
+	// only accepted items are pending, and retries are already counted
+	if j.attempts == 0 {
+		q.pendingJobs.Add(1)
+	}
 	q.jobs = append(q.jobs, j)
 	q.mu.Unlock()
 	q.cond.Signal()
 	return nil
-}
-
-func (q *Queue[T]) pushJob(newJob queueJob[T]) error {
-	if newJob.attempts == 0 {
-		q.pendingJobs.Add(1)
-	}
-	return q.pushJobInternal(newJob)
 }
 
 func (q *Queue[T]) retryJob(j queueJob[T]) error {
@@ -254,7 +251,7 @@ func (q *Queue[T]) Push(item T) error {
 		item:     item,
 		attempts: 0, // new job
 	}
-	return q.pushJob(newJob)
+	return q.pushJobInternal(newJob)
 }
 
 // Pop removes and returns the next item from the queue.
@@ -266,6 +263,10 @@ func (q *Queue[T]) Push(item T) error {
 // It returns (zero, false) if the queue is closed or in draining mode with no items left.
 func (q *Queue[T]) Pop() (T, bool) {
 	job, status := q.popJob()
+	if status {
+		// the caller takes the item over, so a drain must not wait for it
+		q.pendingJobs.Add(-1)
+	}
 	return job.item, status
 }
 
