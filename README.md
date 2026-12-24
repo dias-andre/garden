@@ -331,7 +331,8 @@ No-op by default.
 
 ### `(*Queue).WithRateLimit(items int, interval time.Duration) *Queue[T]`
 
-Limits processing to `items` jobs per `interval` across the whole pool. Implemented with
+Limits processing to `items` jobs per `interval` across the whole pool. Starts are spread
+over the interval (`10` per second means one every 100ms). Implemented with
 a token-bucket limiter; workers wait on the bucket before each job. Cancellation-aware.
 Panics if `items` or `interval` is not positive.
 

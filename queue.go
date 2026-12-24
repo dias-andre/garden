@@ -259,8 +259,9 @@ func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[
 	return q
 }
 
-// WithRateLimit caps the whole pool at items jobs per interval. It panics if
-// items or interval is not positive.
+// WithRateLimit caps the whole pool at items jobs per interval. Starts are
+// spread over the interval instead of coming in a burst. It panics if items or
+// interval is not positive.
 func (q *Queue[T]) WithRateLimit(items int, interval time.Duration) *Queue[T] {
 	// q.rateLimitItems = items
 	// q.rateLimitInterval = interval

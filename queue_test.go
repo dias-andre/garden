@@ -372,3 +372,23 @@ func TestInvalidConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestQueue_RateLimitHasNoInitialBurst(t *testing.T) {
+	var started atomic.Int64
+	q := garden.NewQueue(func(int) error {
+		started.Add(1)
+		return nil
+	}, 8).WithRateLimit(10, time.Second)
+	for i := range 40 {
+		_ = q.Push(i)
+	}
+	q.Serve(t.Context())
+
+	time.Sleep(950 * time.Millisecond)
+	if n := started.Load(); n > 10 {
+		t.Errorf("%d items started in the first second, limit is 10", n)
+	}
+	if err := q.Shutdown(t.Context()); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+}

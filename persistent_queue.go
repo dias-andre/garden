@@ -340,8 +340,8 @@ func (sq *PersistentQueue[T]) WithRetries(r int) *PersistentQueue[T] {
 	return sq
 }
 
-// WithRateLimit caps the whole pool at items jobs per interval, allowing a burst
-// of up to items. It panics if items or interval is not positive. Call it before
+// WithRateLimit caps the whole pool at items jobs per interval. Starts are
+// spread over the interval instead of coming in a burst. It panics if items or interval is not positive. Call it before
 // Serve.
 func (sq *PersistentQueue[T]) WithRateLimit(items int, interval time.Duration) *PersistentQueue[T] {
 	sq.scheduler.WithRateLimit(items, interval)

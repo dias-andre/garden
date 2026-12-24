@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const burstWindow = 10 * time.Millisecond
+
 type RateLimiter struct {
 	mu         sync.Mutex
 	tokens     float64
@@ -20,9 +22,13 @@ func NewRateLimiter(limit int, interval time.Duration) *RateLimiter {
 		panic("garden: rate limit items and interval must be positive")
 	}
 	rate := float64(limit) / interval.Seconds()
+	// The bucket holds a single token, so starts are spaced out instead of coming
+	// in a burst of limit followed by the refill. At high rates it holds 10ms
+	// worth of tokens, or the lateness of the timers would lower the throughput.
+	burst := max(1, rate*burstWindow.Seconds())
 	return &RateLimiter{
-		tokens:     float64(limit),
-		maxTokens:  float64(limit),
+		tokens:     burst,
+		maxTokens:  burst,
 		fillRate:   rate,
 		lastUpdate: time.Now(),
 	}
