@@ -218,7 +218,12 @@ func (q *Queue[T]) startDispatcher(ctx context.Context) {
 // Example:
 //
 //	q := garden.NewQueue[Email](sendEmail, 4)
+//
+// NewQueue panics if count is not positive.
 func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
+	if count <= 0 {
+		panic("garden: worker count must be positive")
+	}
 	q := &Queue[T]{}
 	q.cond = sync.NewCond(&q.mu)
 	q.workerFn = fn
@@ -254,6 +259,8 @@ func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[
 	return q
 }
 
+// WithRateLimit caps the whole pool at items jobs per interval. It panics if
+// items or interval is not positive.
 func (q *Queue[T]) WithRateLimit(items int, interval time.Duration) *Queue[T] {
 	// q.rateLimitItems = items
 	// q.rateLimitInterval = interval

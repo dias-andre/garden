@@ -332,3 +332,43 @@ func TestQueue_ShutdownWithoutServe(t *testing.T) {
 		t.Fatalf("shutdown err: %v", err)
 	}
 }
+
+func TestInvalidConfiguration(t *testing.T) {
+	worker := func(int) error { return nil }
+	hooks := garden.PersistentHooks[int]{
+		CommitPending: mockCommitPending,
+		CommitSuccess: mockCommitSuccess,
+	}
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s: expected a panic", name)
+			}
+		}()
+		fn()
+	}
+
+	for _, count := range []int{0, -1} {
+		if _, err := garden.NewPersistentQueue(worker, count, hooks); err == nil {
+			t.Errorf("count %d: expected an error", count)
+		}
+		mustPanic("NewQueue", func() { garden.NewQueue(worker, count) })
+	}
+
+	persistent, err := garden.NewPersistentQueue(worker, 1, hooks)
+	if err != nil {
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
+	}
+	for _, limit := range []struct {
+		items    int
+		interval time.Duration
+	}{{0, time.Second}, {-1, time.Second}, {1, 0}, {1, -time.Second}} {
+		mustPanic("Queue.WithRateLimit", func() {
+			garden.NewQueue(worker, 1).WithRateLimit(limit.items, limit.interval)
+		})
+		mustPanic("PersistentQueue.WithRateLimit", func() {
+			persistent.WithRateLimit(limit.items, limit.interval)
+		})
+	}
+}

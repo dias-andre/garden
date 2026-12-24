@@ -310,7 +310,7 @@ will be queued twice.
 ### `NewQueue[T any](fn WorkerFn[T], count int) *Queue[T]`
 
 Creates a new queue. `fn` is the function each worker calls for every item. `count` is
-the number of worker goroutines.
+the number of worker goroutines, and `NewQueue` panics if it is not positive.
 
 ### `(*Queue).WithRetries(r int) *Queue[T]`
 
@@ -333,6 +333,7 @@ No-op by default.
 
 Limits processing to `items` jobs per `interval` across the whole pool. Implemented with
 a token-bucket limiter; workers wait on the bucket before each job. Cancellation-aware.
+Panics if `items` or `interval` is not positive.
 
 ### `Push(item T) error`
 
@@ -367,8 +368,8 @@ the drain completes.
 
 ### `NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error)`
 
-Creates a queue which runs `fn` with `count` workers. Returns an error if
-`CommitPending` or `CommitSuccess` is missing.
+Creates a queue which runs `fn` with `count` workers. Returns an error if `count` is not
+positive, or if `CommitPending` or `CommitSuccess` is missing.
 
 ### `PersistentHooks[T]`
 

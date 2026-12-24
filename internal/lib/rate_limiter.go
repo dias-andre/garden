@@ -15,6 +15,10 @@ type RateLimiter struct {
 }
 
 func NewRateLimiter(limit int, interval time.Duration) *RateLimiter {
+	// a zero rate would make Wait compute an overflowing delay and not wait at all
+	if limit <= 0 || interval <= 0 {
+		panic("garden: rate limit items and interval must be positive")
+	}
 	rate := float64(limit) / interval.Seconds()
 	return &RateLimiter{
 		tokens:     float64(limit),

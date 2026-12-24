@@ -190,9 +190,12 @@ type PersistentQueue[T any] struct {
 }
 
 // NewPersistentQueue creates a queue which runs fn with count workers and records
-// the state of each item through h. It returns an error if CommitPending or
-// CommitSuccess is nil. No worker starts before Serve.
+// the state of each item through h. It returns an error if count is not positive
+// or if CommitPending or CommitSuccess is nil. No worker starts before Serve.
 func NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
+	if count <= 0 {
+		return nil, errors.New("count must be positive")
+	}
 	if h.CommitPending == nil {
 		return nil, errors.New("CommitPending is required")
 	}
@@ -338,7 +341,8 @@ func (sq *PersistentQueue[T]) WithRetries(r int) *PersistentQueue[T] {
 }
 
 // WithRateLimit caps the whole pool at items jobs per interval, allowing a burst
-// of up to items. Call it before Serve.
+// of up to items. It panics if items or interval is not positive. Call it before
+// Serve.
 func (sq *PersistentQueue[T]) WithRateLimit(items int, interval time.Duration) *PersistentQueue[T] {
 	sq.scheduler.WithRateLimit(items, interval)
 	return sq
