@@ -11,6 +11,11 @@ this is not the tool. If you need a clean way to fan out work across a few worke
 a script, a CLI, a small service, or a side project, garden gets the job done with zero
 dependencies.
 
+[garden-send](https://github.com/dias-andre/garden-send) is a proof of concept built on
+garden: it sends an e-mail campaign and uses `PersistentQueue` to keep the delivery state
+of each recipient in PostgreSQL. It was the library's first test from the outside, and
+the problems it found with configuration, rate limiting and draining have been fixed.
+
 ## Installation
 
 ```
@@ -440,9 +445,10 @@ retry about to run, starting at `1`, and `OnDeadLetter` receives the number of r
 made, here `3`.
 
 **Q: Can I rate limit the workers?**
-Yes, with `WithRateLimit(items, interval)`. It raises a global cap -- no more than
-`items` jobs start within each `interval`, regardless of how many workers there are. The
-limiter is a token bucket and is cancellation-aware.
+Yes, with `WithRateLimit(items, interval)`. It is a global cap, regardless of how many
+workers there are, and job starts are spread over the `interval`. Above 100 jobs per
+second it may be exceeded by about 1%. The limiter is a token bucket and is
+cancellation-aware.
 
 **Q: What is the channel capacity and can I change it?**
 The dispatch channel has a fixed capacity of 100. This is hardcoded. For a garden-sized
