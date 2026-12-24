@@ -181,3 +181,120 @@ func TestSourcedQueue_Failure(t *testing.T) {
 		})
 	}
 }
+
+func TestSourcedQueue_Stop(t *testing.T) {
+	expired, cancelExpired := context.WithCancel(context.Background())
+	cancelExpired()
+
+	for _, tc := range []struct {
+		name      string
+		rateLimit bool
+		stop      func(*testing.T, *garden.SourcedQueue[int], context.CancelFunc)
+	}{
+		{name: "shutdown", stop: func(t *testing.T, sq *garden.SourcedQueue[int], _ context.CancelFunc) {
+			if err := sq.Shutdown(expired); !errors.Is(err, context.Canceled) {
+				t.Errorf("shutdown err=%v", err)
+			}
+		}},
+		{name: "serve context cancelled", stop: func(_ *testing.T, _ *garden.SourcedQueue[int], cancel context.CancelFunc) {
+			cancel()
+		}},
+		{name: "drain timeout", stop: func(t *testing.T, sq *garden.SourcedQueue[int], _ context.CancelFunc) {
+			if err := sq.DrainAndShutdown(expired); !errors.Is(err, context.Canceled) {
+				t.Errorf("drain err=%v", err)
+			}
+		}},
+		{name: "cancelled while rate limited", rateLimit: true, stop: func(_ *testing.T, _ *garden.SourcedQueue[int], cancel context.CancelFunc) {
+			cancel()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 10)
+			release := make(chan struct{})
+			var runs, successes, failures atomic.Int64
+			sq, err := garden.NewSourcedQueue(func(int) error {
+				runs.Add(1)
+				started <- struct{}{}
+				<-release
+				return nil
+			}, 1, garden.SourcedHooks[int]{
+				CommitPending: mockCommitPending,
+				CommitSuccess: func(context.Context, int) error {
+					successes.Add(1)
+					return nil
+				},
+				CommitFailed: func(context.Context, int, error, int) error {
+					failures.Add(1)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("failed to create SourcedQueue, err: %v", err)
+			}
+			if tc.rateLimit {
+				sq.WithRateLimit(1, time.Hour)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sq.Serve(ctx)
+			for i := range 5 {
+				if err := sq.Push(i); err != nil {
+					t.Fatalf("push err: %v", err)
+				}
+			}
+			<-started
+
+			tc.stop(t, sq, cancel)
+			if err := sq.Push(99); !errors.Is(err, garden.ErrQueueClosed) {
+				t.Errorf("push err=%v, want ErrQueueClosed", err)
+			}
+			close(release)
+
+			waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelWait()
+			if err := sq.Shutdown(waitCtx); err != nil {
+				t.Fatalf("shutdown err: %v", err)
+			}
+			if runs.Load() != 1 || successes.Load() != 1 || failures.Load() != 0 {
+				t.Errorf("runs=%d successes=%d failures=%d, want 1, 1 and 0",
+					runs.Load(), successes.Load(), failures.Load())
+			}
+		})
+	}
+}
+
+func TestSourcedQueue_ShutdownInterruptsBackoff(t *testing.T) {
+	backingOff := make(chan struct{})
+	var failures atomic.Int64
+	sq, err := garden.NewSourcedQueue(func(int) error {
+		return errors.New("boom")
+	}, 1, garden.SourcedHooks[int]{
+		CommitPending: mockCommitPending,
+		CommitSuccess: mockCommitSuccess,
+		CommitFailed: func(context.Context, int, error, int) error {
+			failures.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create SourcedQueue, err: %v", err)
+	}
+	sq.WithRetries(1).WithBackoff(func(int) time.Duration {
+		close(backingOff)
+		return time.Hour
+	})
+	sq.Serve(t.Context())
+	if err := sq.Push(1); err != nil {
+		t.Fatalf("push err: %v", err)
+	}
+	<-backingOff
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := sq.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+	if failures.Load() != 0 {
+		t.Errorf("an interrupted item was reported as failed")
+	}
+}

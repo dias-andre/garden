@@ -22,6 +22,41 @@ type localSource[T any] struct {
 
 	closed   bool
 	draining bool
+
+	// set by start
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// start derives the context of a run. Cancelling it closes the source.
+func (s *localSource[T]) start(parent context.Context) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	s.ctx, s.cancel = ctx, cancel
+	context.AfterFunc(ctx, s.close)
+	return ctx
+}
+
+// stopped must be called with mu held.
+func (s *localSource[T]) stopped() bool {
+	return s.closed || (s.ctx != nil && s.ctx.Err() != nil)
+}
+
+func (s *localSource[T]) hookContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(s.ctx)
+}
+
+// abandoned reports whether the source was stopped before all items finished.
+func (s *localSource[T]) abandoned() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped() && s.pending > 0
 }
 
 // reserve counts a new item as pending before it is committed, so a drain
@@ -29,7 +64,7 @@ type localSource[T any] struct {
 func (s *localSource[T]) reserve() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.stopped() {
 		return ErrQueueClosed
 	}
 	if s.draining {
@@ -62,18 +97,21 @@ func (s *localSource[T]) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
+	// cancelled under the lock, so whoever sees the source closed also sees it
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.cond.Broadcast()
 }
 
 func (s *localSource[T]) enableDraining() error {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.stopped() {
 		return ErrQueueClosed
 	}
 	s.draining = true
 	s.cond.Broadcast()
-	s.mu.Unlock()
 	return nil
 }
 
@@ -81,11 +119,11 @@ func (s *localSource[T]) Next(_ context.Context) (queueJob[T], bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for s.fifo.Size() == 0 && !s.closed && !(s.draining && s.pending == 0) {
+	for s.fifo.Size() == 0 && !s.stopped() && !(s.draining && s.pending == 0) {
 		s.cond.Wait()
 	}
 
-	if s.fifo.Size() == 0 {
+	if s.stopped() || s.fifo.Size() == 0 {
 		var zero queueJob[T]
 		return zero, false
 	}
@@ -120,9 +158,6 @@ type SourcedQueue[T any] struct {
 	scheduler *scheds.Scheduler[queueJob[T]]
 
 	hooks SourcedHooks[T]
-
-	ctx       context.Context
-	cancelCtx context.CancelFunc
 }
 
 func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*SourcedQueue[T], error) {
@@ -160,8 +195,6 @@ func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*So
 		}
 	}
 
-	sq.ctx, sq.cancelCtx = context.WithCancel(context.Background())
-
 	return sq, nil
 }
 
@@ -173,7 +206,7 @@ func (sq *SourcedQueue[T]) Push(item T) error {
 		return err
 	}
 	job := queueJob[T]{item: item}
-	if err := sq.hooks.CommitPending(sq.ctx, item); err != nil {
+	if err := sq.hooks.CommitPending(sq.source.hookContext(), item); err != nil {
 		sq.source.Done(job)
 		return err
 	}
@@ -185,43 +218,58 @@ func (sq *SourcedQueue[T]) Push(item T) error {
 	return nil
 }
 
+// Serve starts processing and returns immediately. It must be called once.
+// Cancelling ctx has the same effect as Shutdown, without waiting.
 func (sq *SourcedQueue[T]) Serve(ctx context.Context) {
-	sq.ctx, sq.cancelCtx = context.WithCancel(ctx)
-	sq.scheduler.Start(ctx)
+	sq.scheduler.Start(sq.source.start(ctx))
 }
 
+// Shutdown closes the queue: running items finish, pending backoffs are
+// interrupted and no other item is started. Unprocessed items are not reported
+// as failed, so they remain pending in the store.
+//
+// It waits for the running items until ctx is done.
 func (sq *SourcedQueue[T]) Shutdown(ctx context.Context) error {
 	sq.source.close()
+	select {
+	case <-sq.wait():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// DrainAndShutdown rejects new items and closes the queue once all accepted
+// items have succeeded or failed.
+//
+// If ctx is done first, the queue is closed as in Shutdown and ctx.Err() is
+// returned. ErrQueueClosed means it was closed before the drain finished.
+func (sq *SourcedQueue[T]) DrainAndShutdown(ctx context.Context) error {
+	if err := sq.source.enableDraining(); err != nil {
+		return err
+	}
+	// the source is closed on every path, which also releases the context
+	defer sq.source.close()
+
+	select {
+	case <-sq.wait():
+		if sq.source.abandoned() {
+			return ErrQueueClosed
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// wait returns a channel closed when the dispatcher and the workers return.
+func (sq *SourcedQueue[T]) wait() <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		sq.scheduler.WaitRoutines()
 		close(done)
 	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (sq *SourcedQueue[T]) DrainAndShutdown(ctx context.Context) error {
-	if drainErr := sq.source.enableDraining(); drainErr != nil {
-		return drainErr
-	}
-	done := make(chan struct{})
-	go func() {
-		sq.scheduler.WaitRoutines()
-		sq.cancelCtx()
-		done <- struct{}{}
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		sq.source.close()
-		return ctx.Err()
-	}
+	return done
 }
 
 func (sq *SourcedQueue[T]) WithRetries(r int) *SourcedQueue[T] {
