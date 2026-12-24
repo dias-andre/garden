@@ -48,7 +48,7 @@ func main() {
   _ = q.Push(fmt.Sprintf("job-%d", i))
  }
 
- if err := q.Shutdown(ctx); err != nil {
+ if err := q.DrainAndShutdown(ctx); err != nil {
   fmt.Println("shutdown failed:", err)
  }
  fmt.Println("all done")
@@ -215,11 +215,10 @@ delay.
 
 ### Graceful shutdown
 
-When the context passed to `Serve` is cancelled, a background goroutine calls `Close()`
-on the queue. This sets a `closed` flag, broadcasts to all blocked `Pop()` calls, and
-cancels the queue's internal context (which also aborts any sleeping backoff or
-rate-limit wait). The dispatcher sees the queue is closed, finishes sending any
-remaining items, closes the channel, and the workers drain whatever is left.
+When the context passed to `Serve` is cancelled, the queue calls `Close()` on itself.
+This sets a `closed` flag, broadcasts to all blocked `Pop()` calls, and cancels the
+queue's internal context (which also aborts any sleeping backoff or rate-limit wait).
+Running items finish, and the ones not yet started are discarded.
 
 There are two ways to stop a running queue:
 
@@ -232,16 +231,19 @@ There are two ways to stop a running queue:
   dispatcher tell "empty buffer" from "empty buffer with retries still to be re-queued".
   If the deadline expires, it forces a `Close()` and returns the error.
 
+To process everything before stopping, call `DrainAndShutdown` without cancelling the
+`Serve` context first. Its own context bounds how long the drain may take:
+
 ```go
-ctx, cancel := context.WithCancel(context.Background())
-q.Serve(ctx)
+q.Serve(context.Background())
 
 // push some items...
 _ = q.Push("work-1")
 _ = q.Push("work-2")
 
-cancel()                             // signal shutdown
-if err := q.DrainAndShutdown(context.Background()); err != nil {
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := q.DrainAndShutdown(ctx); err != nil {
     log.Println("drain failed:", err)
 }
 ```
@@ -283,7 +285,8 @@ blocks.
 ### `Pop() (T, bool)`
 
 Removes and returns the next item from the queue. Blocks until an item is available or
-the queue is closed/draining. Returns `(zero, false)` when no items remain.
+the queue is closed/draining. Returns `(zero, false)` when the queue is closed or no items
+remain.
 
 ### `Serve(ctx context.Context)`
 
