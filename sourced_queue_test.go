@@ -2,6 +2,7 @@ package garden_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -14,25 +15,73 @@ import (
 func mockCommitPending(_ context.Context, _ int) error { return nil }
 func mockCommitSuccess(_ context.Context, _ int) error { return nil }
 
-func TestSourcedQueue_PushPop(t *testing.T) {
-	sq, err := garden.NewSourcedQueue(func(i int) error {
-		return nil
-	}, 2, garden.SourcedHooks[int]{
-		CommitPending: mockCommitPending,
+func TestSourcedQueue_PushRejected(t *testing.T) {
+	var commits int
+	sq, err := garden.NewSourcedQueue(func(int) error { return nil }, 1, garden.SourcedHooks[int]{
+		CommitPending: func(context.Context, int) error {
+			commits++
+			return nil
+		},
 		CommitSuccess: mockCommitSuccess,
 	})
-
 	if err != nil {
 		t.Fatalf("failed to create SourcedQueue, err: %v", err)
 	}
 
-	_ = sq.Push(1)
-	_ = sq.Push(2)
-	_ = sq.Push(3)
+	if err := sq.Shutdown(t.Context()); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+	if err := sq.Push(1); !errors.Is(err, garden.ErrQueueClosed) {
+		t.Errorf("push err=%v, want ErrQueueClosed", err)
+	}
+	if commits != 0 {
+		t.Errorf("CommitPending called %d times for a rejected item", commits)
+	}
+}
 
-	got, ok := sq.Pop(t.Context())
-	if !ok || got != 1 {
-		t.Fatalf("expected (1, true), got (%d, %v)", got, ok)
+func TestSourcedQueue_DrainWaitsForPush(t *testing.T) {
+	committing := make(chan struct{})
+	release := make(chan struct{})
+	var processed atomic.Int64
+	sq, err := garden.NewSourcedQueue(func(int) error {
+		processed.Add(1)
+		return nil
+	}, 1, garden.SourcedHooks[int]{
+		CommitPending: func(context.Context, int) error {
+			close(committing)
+			<-release
+			return nil
+		},
+		CommitSuccess: mockCommitSuccess,
+	})
+	if err != nil {
+		t.Fatalf("failed to create SourcedQueue, err: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	sq.Serve(ctx)
+
+	pushed := make(chan error, 1)
+	go func() { pushed <- sq.Push(1) }()
+	<-committing
+
+	drained := make(chan error, 1)
+	go func() { drained <- sq.DrainAndShutdown(ctx) }()
+	select {
+	case err := <-drained:
+		t.Fatalf("drain finished before the push, err: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+
+	if err := <-pushed; err != nil {
+		t.Errorf("push err: %v", err)
+	}
+	if err := <-drained; err != nil {
+		t.Errorf("shutdown err: %v", err)
+	}
+	if processed.Load() != 1 {
+		t.Errorf("processed=%d, want 1", processed.Load())
 	}
 }
 

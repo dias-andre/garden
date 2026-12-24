@@ -4,18 +4,20 @@ package scheds
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dias-andre/garden/internal/lib"
 )
 
 type SchedulerSource[T any] interface {
+	// Next blocks until there is a job. It returns false when no more jobs will come.
 	Next(context.Context) (T, bool)
+	// Done is called once a job has succeeded or definitively failed.
+	Done(T)
 }
 
 type SchedulerSourceWithRetry[T any] interface {
-	Next(context.Context) (T, bool)
+	SchedulerSource[T]
 	CanRetry(T, error) bool
 	EnqueueRetry(ctx context.Context, j T, e error) error
 }
@@ -31,12 +33,10 @@ type Scheduler[T any] struct {
 	OnFailureHook func(context.Context, T, error)
 	OnSuccessHook func(context.Context, T)
 	OnBackoffHook func(T, context.Context)
-	MaxRetries    int
 
 	wg  sync.WaitGroup
 	ctx context.Context
 
-	pendingJobs    atomic.Int64
 	dispatchedJobs chan T
 }
 
@@ -44,14 +44,14 @@ func (s *Scheduler[T]) onSuccess(j T) {
 	if s.OnSuccessHook != nil {
 		s.OnSuccessHook(s.ctx, j)
 	}
-	s.pendingJobs.Add(-1)
+	s.Source.Done(j)
 }
 
 func (s *Scheduler[T]) onFailure(j T, err error) {
 	if s.OnFailureHook != nil {
 		s.OnFailureHook(s.ctx, j, err)
 	}
-	s.pendingJobs.Add(-1)
+	s.Source.Done(j)
 }
 
 func (s *Scheduler[T]) handleBackoff(job T) {
@@ -79,14 +79,6 @@ func (s *Scheduler[T]) processJob(job T) {
 	s.onSuccess(job)
 }
 
-func (s *Scheduler[T]) GetPendingJobs() int64 {
-	return s.pendingJobs.Load()
-}
-
-func (s *Scheduler[T]) IncPendingJobs() int64 {
-	return s.pendingJobs.Add(1)
-}
-
 func (s *Scheduler[T]) WithRateLimit(items int, t time.Duration) *Scheduler[T] {
 	s.UseRateLimit = true
 	s.Limiter = lib.NewRateLimiter(items, t)
@@ -105,11 +97,7 @@ func (s *Scheduler[T]) Start(ctx context.Context) {
 		for {
 			item, ok := s.Source.Next(ctx)
 			if !ok {
-				if s.pendingJobs.Load() == 0 {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-				continue
+				return
 			}
 			select {
 			case s.dispatchedJobs <- item:

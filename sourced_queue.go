@@ -17,24 +17,44 @@ type localSource[T any] struct {
 	fifo *lib.Fifo[queueJob[T]]
 
 	maxRetries int
+	// accepted items that have not succeeded or failed yet
+	pending int
 
 	closed   bool
 	draining bool
 }
 
-func (s *localSource[T]) pushJob(job queueJob[T]) error {
+// reserve counts a new item as pending before it is committed, so a drain
+// cannot finish while the CommitPending hook is still running.
+func (s *localSource[T]) reserve() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return ErrQueueClosed
 	}
-	if s.draining && job.attempts == 0 {
-		s.mu.Unlock()
+	if s.draining {
 		return ErrQueueDraining
 	}
-	s.mu.Unlock()
+	s.pending++
+	return nil
+}
+
+// Done releases a pending item.
+func (s *localSource[T]) Done(queueJob[T]) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending--
+	s.cond.Broadcast()
+}
+
+func (s *localSource[T]) pushJob(job queueJob[T]) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrQueueClosed
+	}
 	s.fifo.Push(job)
-	s.cond.Signal()
+	s.cond.Broadcast()
 	return nil
 }
 
@@ -61,7 +81,7 @@ func (s *localSource[T]) Next(_ context.Context) (queueJob[T], bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for s.fifo.Size() == 0 && !s.closed && !s.draining {
+	for s.fifo.Size() == 0 && !s.closed && !(s.draining && s.pending == 0) {
 		s.cond.Wait()
 	}
 
@@ -145,23 +165,24 @@ func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*So
 	return sq, nil
 }
 
+// Push commits the item as pending and queues it for processing.
+//
+// CommitPending is not called if the queue is already closed or draining.
 func (sq *SourcedQueue[T]) Push(item T) error {
-	if commitErr := sq.hooks.CommitPending(sq.ctx, item); commitErr != nil {
-		return commitErr
-	}
-	if err := sq.source.pushJob(queueJob[T]{
-		item:     item,
-		attempts: 0,
-	}); err != nil {
+	if err := sq.source.reserve(); err != nil {
 		return err
 	}
-	sq.scheduler.IncPendingJobs()
+	job := queueJob[T]{item: item}
+	if err := sq.hooks.CommitPending(sq.ctx, item); err != nil {
+		sq.source.Done(job)
+		return err
+	}
+	// The queue may have been closed meanwhile. The item is already committed,
+	// so it stays pending in the store.
+	if err := sq.source.pushJob(job); err != nil {
+		sq.source.Done(job)
+	}
 	return nil
-}
-
-func (sq *SourcedQueue[T]) Pop(ctx context.Context) (T, bool) {
-	job, status := sq.source.Next(ctx)
-	return job.item, status
 }
 
 func (sq *SourcedQueue[T]) Serve(ctx context.Context) {
