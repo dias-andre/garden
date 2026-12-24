@@ -248,6 +248,63 @@ if err := q.DrainAndShutdown(ctx); err != nil {
 }
 ```
 
+## Persistent queue
+
+`PersistentQueue` is for work whose state must outlive the process. It records each item
+as pending, succeeded or failed through hooks you write, so the storage is your choice:
+SQLite, Postgres, a data lake, a file. The queue stores nothing by itself. It is still
+under development.
+
+```go
+q, err := garden.NewPersistentQueue(sendEmail, 4, garden.PersistentHooks[Email]{
+ CommitPending: repo.MarkPending, // func(ctx context.Context, item Email) error
+ CommitSuccess: repo.MarkSent,    // func(ctx context.Context, item Email) error
+ CommitFailed:  repo.MarkFailed,  // func(ctx, item Email, err error, retries int) error
+ OnHookError: func(_ context.Context, item Email, err error) {
+  log.Printf("could not save %q: %v", item.Subject, err)
+ },
+})
+if err != nil {
+ return err
+}
+
+// recover what a previous run left behind
+pending, err := repo.LoadPending(ctx)
+if err != nil {
+ return err
+}
+if err := q.Restore(pending...); err != nil {
+ return err
+}
+
+q.Serve(ctx)
+if err := q.Push(newEmail); err != nil { // calls CommitPending, then queues
+ return err
+}
+```
+
+`WithRetries`, `WithBackoff` and `WithRateLimit` work as in `Queue`.
+
+- `CommitPending` and `CommitSuccess` are required. Without `CommitFailed`, failed items
+  stay pending in your store and would be restored again.
+- Workers call the hooks concurrently, so they must be safe for that.
+- When the queue stops, running items finish. The others get no commit and stay pending.
+- An item can run more than once, for instance if the process dies before
+  `CommitSuccess`. Make the worker tolerate that.
+
+### Why there is no read hook
+
+The hooks only write. To read pending items, query your store and call `Restore`, which
+queues them without calling `CommitPending` again.
+
+A read hook would make the queue decide when to read, how to page through the results
+and what to do when reading fails. Those choices depend on the storage, so they stay in
+your code, and the library stays small.
+
+To consume items written by other processes, call `Restore` periodically. Your query must
+then claim the items it returns, for example by marking them as running, or the same item
+will be queued twice.
+
 ## API
 
 ### `NewQueue[T any](fn WorkerFn[T], count int) *Queue[T]`
