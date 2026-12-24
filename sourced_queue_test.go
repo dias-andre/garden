@@ -128,7 +128,7 @@ func TestSourcedQueue_Failure(t *testing.T) {
 		{name: "with retries", retries: 2, backoffs: []int{1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var runs, successes, failures, attempts int
+			var runs, successes, failures, retries int
 			var failure error
 			var backoffs []int
 
@@ -143,7 +143,7 @@ func TestSourcedQueue_Failure(t *testing.T) {
 				},
 				CommitFailed: func(_ context.Context, _ int, err error, n int) error {
 					failures++
-					failure, attempts = err, n
+					failure, retries = err, n
 					return nil
 				},
 			})
@@ -169,8 +169,8 @@ func TestSourcedQueue_Failure(t *testing.T) {
 			if successes != 0 || failures != 1 {
 				t.Errorf("successes=%d failures=%d, want 0 and 1", successes, failures)
 			}
-			if attempts != total {
-				t.Errorf("attempts=%d, want %d", attempts, total)
+			if retries != tc.retries {
+				t.Errorf("retries=%d, want %d", retries, tc.retries)
 			}
 			if want := fmt.Sprintf("run %d", total); failure == nil || failure.Error() != want {
 				t.Errorf("err=%v, want %q", failure, want)

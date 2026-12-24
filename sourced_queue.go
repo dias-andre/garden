@@ -152,7 +152,8 @@ type SourcedHooks[T any] struct {
 	CommitPending func(ctx context.Context, item T) error
 	CommitSuccess func(ctx context.Context, item T) error
 
-	CommitFailed func(ctx context.Context, item T, err error, attempts int) error
+	// CommitFailed is optional. retries is 0 if the item ran only once.
+	CommitFailed func(ctx context.Context, item T, err error, retries int) error
 
 	// OnHookError is optional. It receives the errors returned by CommitSuccess
 	// and CommitFailed; errors from CommitPending are returned by Push.
@@ -202,7 +203,7 @@ func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*So
 	if sq.hooks.CommitFailed != nil {
 		sq.scheduler.OnFailureHook = func(ctx context.Context, qj queueJob[T], err error) {
 			ctx = context.WithoutCancel(ctx)
-			if hookErr := sq.hooks.CommitFailed(ctx, qj.item, err, qj.attempts+1); hookErr != nil {
+			if hookErr := sq.hooks.CommitFailed(ctx, qj.item, err, qj.attempts); hookErr != nil {
 				sq.hookError(ctx, qj.item, fmt.Errorf("commit failed: %w", hookErr))
 			}
 		}
