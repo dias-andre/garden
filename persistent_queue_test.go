@@ -15,9 +15,9 @@ import (
 func mockCommitPending(_ context.Context, _ int) error { return nil }
 func mockCommitSuccess(_ context.Context, _ int) error { return nil }
 
-func TestSourcedQueue_PushRejected(t *testing.T) {
+func TestPersistentQueue_PushRejected(t *testing.T) {
 	var commits int
-	sq, err := garden.NewSourcedQueue(func(int) error { return nil }, 1, garden.SourcedHooks[int]{
+	sq, err := garden.NewPersistentQueue(func(int) error { return nil }, 1, garden.PersistentHooks[int]{
 		CommitPending: func(context.Context, int) error {
 			commits++
 			return nil
@@ -25,7 +25,7 @@ func TestSourcedQueue_PushRejected(t *testing.T) {
 		CommitSuccess: mockCommitSuccess,
 	})
 	if err != nil {
-		t.Fatalf("failed to create SourcedQueue, err: %v", err)
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
 	}
 
 	if err := sq.Shutdown(t.Context()); err != nil {
@@ -39,14 +39,14 @@ func TestSourcedQueue_PushRejected(t *testing.T) {
 	}
 }
 
-func TestSourcedQueue_DrainWaitsForPush(t *testing.T) {
+func TestPersistentQueue_DrainWaitsForPush(t *testing.T) {
 	committing := make(chan struct{})
 	release := make(chan struct{})
 	var processed atomic.Int64
-	sq, err := garden.NewSourcedQueue(func(int) error {
+	sq, err := garden.NewPersistentQueue(func(int) error {
 		processed.Add(1)
 		return nil
-	}, 1, garden.SourcedHooks[int]{
+	}, 1, garden.PersistentHooks[int]{
 		CommitPending: func(context.Context, int) error {
 			close(committing)
 			<-release
@@ -55,7 +55,7 @@ func TestSourcedQueue_DrainWaitsForPush(t *testing.T) {
 		CommitSuccess: mockCommitSuccess,
 	})
 	if err != nil {
-		t.Fatalf("failed to create SourcedQueue, err: %v", err)
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -85,20 +85,20 @@ func TestSourcedQueue_DrainWaitsForPush(t *testing.T) {
 	}
 }
 
-func TestSourcedQueue_Processing(t *testing.T) {
+func TestPersistentQueue_Processing(t *testing.T) {
 	numWorkers := 8
 	numItems := 10_000
 	var processed atomic.Int64
-	sq, err := garden.NewSourcedQueue(func(i int) error {
+	sq, err := garden.NewPersistentQueue(func(i int) error {
 		processed.Add(1)
 		return nil
-	}, numWorkers, garden.SourcedHooks[int]{
+	}, numWorkers, garden.PersistentHooks[int]{
 		CommitPending: mockCommitPending,
 		CommitSuccess: mockCommitSuccess,
 	})
 
 	if err != nil {
-		t.Fatalf("failed to create SourcedQueue, err: %v", err)
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -118,7 +118,7 @@ func TestSourcedQueue_Processing(t *testing.T) {
 	}
 }
 
-func TestSourcedQueue_Failure(t *testing.T) {
+func TestPersistentQueue_Failure(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		retries  int
@@ -132,10 +132,10 @@ func TestSourcedQueue_Failure(t *testing.T) {
 			var failure error
 			var backoffs []int
 
-			sq, err := garden.NewSourcedQueue(func(int) error {
+			sq, err := garden.NewPersistentQueue(func(int) error {
 				runs++
 				return fmt.Errorf("run %d", runs)
-			}, 1, garden.SourcedHooks[int]{
+			}, 1, garden.PersistentHooks[int]{
 				CommitPending: mockCommitPending,
 				CommitSuccess: func(context.Context, int) error {
 					successes++
@@ -148,7 +148,7 @@ func TestSourcedQueue_Failure(t *testing.T) {
 				},
 			})
 			if err != nil {
-				t.Fatalf("failed to create SourcedQueue, err: %v", err)
+				t.Fatalf("failed to create PersistentQueue, err: %v", err)
 			}
 			sq.WithRetries(tc.retries).WithBackoff(func(n int) time.Duration {
 				backoffs = append(backoffs, n)
@@ -182,29 +182,29 @@ func TestSourcedQueue_Failure(t *testing.T) {
 	}
 }
 
-func TestSourcedQueue_Stop(t *testing.T) {
+func TestPersistentQueue_Stop(t *testing.T) {
 	expired, cancelExpired := context.WithCancel(context.Background())
 	cancelExpired()
 
 	for _, tc := range []struct {
 		name      string
 		rateLimit bool
-		stop      func(*testing.T, *garden.SourcedQueue[int], context.CancelFunc)
+		stop      func(*testing.T, *garden.PersistentQueue[int], context.CancelFunc)
 	}{
-		{name: "shutdown", stop: func(t *testing.T, sq *garden.SourcedQueue[int], _ context.CancelFunc) {
+		{name: "shutdown", stop: func(t *testing.T, sq *garden.PersistentQueue[int], _ context.CancelFunc) {
 			if err := sq.Shutdown(expired); !errors.Is(err, context.Canceled) {
 				t.Errorf("shutdown err=%v", err)
 			}
 		}},
-		{name: "serve context cancelled", stop: func(_ *testing.T, _ *garden.SourcedQueue[int], cancel context.CancelFunc) {
+		{name: "serve context cancelled", stop: func(_ *testing.T, _ *garden.PersistentQueue[int], cancel context.CancelFunc) {
 			cancel()
 		}},
-		{name: "drain timeout", stop: func(t *testing.T, sq *garden.SourcedQueue[int], _ context.CancelFunc) {
+		{name: "drain timeout", stop: func(t *testing.T, sq *garden.PersistentQueue[int], _ context.CancelFunc) {
 			if err := sq.DrainAndShutdown(expired); !errors.Is(err, context.Canceled) {
 				t.Errorf("drain err=%v", err)
 			}
 		}},
-		{name: "cancelled while rate limited", rateLimit: true, stop: func(_ *testing.T, _ *garden.SourcedQueue[int], cancel context.CancelFunc) {
+		{name: "cancelled while rate limited", rateLimit: true, stop: func(_ *testing.T, _ *garden.PersistentQueue[int], cancel context.CancelFunc) {
 			cancel()
 		}},
 	} {
@@ -212,12 +212,12 @@ func TestSourcedQueue_Stop(t *testing.T) {
 			started := make(chan struct{}, 10)
 			release := make(chan struct{})
 			var runs, successes, failures atomic.Int64
-			sq, err := garden.NewSourcedQueue(func(int) error {
+			sq, err := garden.NewPersistentQueue(func(int) error {
 				runs.Add(1)
 				started <- struct{}{}
 				<-release
 				return nil
-			}, 1, garden.SourcedHooks[int]{
+			}, 1, garden.PersistentHooks[int]{
 				CommitPending: mockCommitPending,
 				CommitSuccess: func(context.Context, int) error {
 					successes.Add(1)
@@ -229,7 +229,7 @@ func TestSourcedQueue_Stop(t *testing.T) {
 				},
 			})
 			if err != nil {
-				t.Fatalf("failed to create SourcedQueue, err: %v", err)
+				t.Fatalf("failed to create PersistentQueue, err: %v", err)
 			}
 			if tc.rateLimit {
 				sq.WithRateLimit(1, time.Hour)
@@ -263,12 +263,12 @@ func TestSourcedQueue_Stop(t *testing.T) {
 	}
 }
 
-func TestSourcedQueue_ShutdownInterruptsBackoff(t *testing.T) {
+func TestPersistentQueue_ShutdownInterruptsBackoff(t *testing.T) {
 	backingOff := make(chan struct{})
 	var failures atomic.Int64
-	sq, err := garden.NewSourcedQueue(func(int) error {
+	sq, err := garden.NewPersistentQueue(func(int) error {
 		return errors.New("boom")
-	}, 1, garden.SourcedHooks[int]{
+	}, 1, garden.PersistentHooks[int]{
 		CommitPending: mockCommitPending,
 		CommitSuccess: mockCommitSuccess,
 		CommitFailed: func(context.Context, int, error, int) error {
@@ -277,7 +277,7 @@ func TestSourcedQueue_ShutdownInterruptsBackoff(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("failed to create SourcedQueue, err: %v", err)
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
 	}
 	sq.WithRetries(1).WithBackoff(func(int) time.Duration {
 		close(backingOff)
@@ -299,7 +299,7 @@ func TestSourcedQueue_ShutdownInterruptsBackoff(t *testing.T) {
 	}
 }
 
-func TestSourcedQueue_HookErrors(t *testing.T) {
+func TestPersistentQueue_HookErrors(t *testing.T) {
 	boom := errors.New("store down")
 
 	for _, tc := range []struct {
@@ -317,18 +317,18 @@ func TestSourcedQueue_HookErrors(t *testing.T) {
 				commitCtxErr = ctx.Err()
 				return boom
 			}
-			sq, err := garden.NewSourcedQueue(func(int) error {
+			sq, err := garden.NewPersistentQueue(func(int) error {
 				close(started)
 				<-release
 				return tc.workerErr
-			}, 1, garden.SourcedHooks[int]{
+			}, 1, garden.PersistentHooks[int]{
 				CommitPending: mockCommitPending,
 				CommitSuccess: func(ctx context.Context, _ int) error { return commit(ctx) },
 				CommitFailed:  func(ctx context.Context, _ int, _ error, _ int) error { return commit(ctx) },
 				OnHookError:   func(_ context.Context, _ int, err error) { reported = err },
 			})
 			if err != nil {
-				t.Fatalf("failed to create SourcedQueue, err: %v", err)
+				t.Fatalf("failed to create PersistentQueue, err: %v", err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

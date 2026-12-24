@@ -146,9 +146,9 @@ func (s *localSource[T]) EnqueueRetry(_ context.Context, job queueJob[T], err er
 	return s.pushJob(job)
 }
 
-// SourcedHooks persist the state of each item. The contexts they receive are
+// PersistentHooks persist the state of each item. The contexts they receive are
 // not cancelled when the queue stops, so that the last results can be saved.
-type SourcedHooks[T any] struct {
+type PersistentHooks[T any] struct {
 	CommitPending func(ctx context.Context, item T) error
 	CommitSuccess func(ctx context.Context, item T) error
 
@@ -160,15 +160,15 @@ type SourcedHooks[T any] struct {
 	OnHookError func(ctx context.Context, item T, err error)
 }
 
-type SourcedQueue[T any] struct {
+type PersistentQueue[T any] struct {
 	workerFn  func(T) error
 	source    *localSource[T]
 	scheduler *scheds.Scheduler[queueJob[T]]
 
-	hooks SourcedHooks[T]
+	hooks PersistentHooks[T]
 }
 
-func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*SourcedQueue[T], error) {
+func NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
 	if h.CommitPending == nil {
 		return nil, errors.New("CommitPending is required")
 	}
@@ -177,7 +177,7 @@ func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*So
 	}
 
 	fifo := lib.NewFifo[queueJob[T]]()
-	sq := &SourcedQueue[T]{
+	sq := &PersistentQueue[T]{
 		workerFn: fn,
 		source: &localSource[T]{
 			fifo: fifo,
@@ -212,7 +212,7 @@ func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*So
 	return sq, nil
 }
 
-func (sq *SourcedQueue[T]) hookError(ctx context.Context, item T, err error) {
+func (sq *PersistentQueue[T]) hookError(ctx context.Context, item T, err error) {
 	if sq.hooks.OnHookError != nil {
 		sq.hooks.OnHookError(ctx, item, err)
 	}
@@ -221,7 +221,7 @@ func (sq *SourcedQueue[T]) hookError(ctx context.Context, item T, err error) {
 // Push commits the item as pending and queues it for processing.
 //
 // CommitPending is not called if the queue is already closed or draining.
-func (sq *SourcedQueue[T]) Push(item T) error {
+func (sq *PersistentQueue[T]) Push(item T) error {
 	if err := sq.source.reserve(); err != nil {
 		return err
 	}
@@ -240,7 +240,7 @@ func (sq *SourcedQueue[T]) Push(item T) error {
 
 // Serve starts processing and returns immediately. It must be called once.
 // Cancelling ctx has the same effect as Shutdown, without waiting.
-func (sq *SourcedQueue[T]) Serve(ctx context.Context) {
+func (sq *PersistentQueue[T]) Serve(ctx context.Context) {
 	sq.scheduler.Start(sq.source.start(ctx))
 }
 
@@ -249,7 +249,7 @@ func (sq *SourcedQueue[T]) Serve(ctx context.Context) {
 // as failed, so they remain pending in the store.
 //
 // It waits for the running items until ctx is done.
-func (sq *SourcedQueue[T]) Shutdown(ctx context.Context) error {
+func (sq *PersistentQueue[T]) Shutdown(ctx context.Context) error {
 	sq.source.close()
 	select {
 	case <-sq.wait():
@@ -264,7 +264,7 @@ func (sq *SourcedQueue[T]) Shutdown(ctx context.Context) error {
 //
 // If ctx is done first, the queue is closed as in Shutdown and ctx.Err() is
 // returned. ErrQueueClosed means it was closed before the drain finished.
-func (sq *SourcedQueue[T]) DrainAndShutdown(ctx context.Context) error {
+func (sq *PersistentQueue[T]) DrainAndShutdown(ctx context.Context) error {
 	if err := sq.source.enableDraining(); err != nil {
 		return err
 	}
@@ -283,7 +283,7 @@ func (sq *SourcedQueue[T]) DrainAndShutdown(ctx context.Context) error {
 }
 
 // wait returns a channel closed when the dispatcher and the workers return.
-func (sq *SourcedQueue[T]) wait() <-chan struct{} {
+func (sq *PersistentQueue[T]) wait() <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		sq.scheduler.WaitRoutines()
@@ -292,17 +292,17 @@ func (sq *SourcedQueue[T]) wait() <-chan struct{} {
 	return done
 }
 
-func (sq *SourcedQueue[T]) WithRetries(r int) *SourcedQueue[T] {
+func (sq *PersistentQueue[T]) WithRetries(r int) *PersistentQueue[T] {
 	sq.source.maxRetries = r
 	return sq
 }
 
-func (sq *SourcedQueue[T]) WithRateLimit(items int, interval time.Duration) *SourcedQueue[T] {
+func (sq *PersistentQueue[T]) WithRateLimit(items int, interval time.Duration) *PersistentQueue[T] {
 	sq.scheduler.WithRateLimit(items, interval)
 	return sq
 }
 
-func (sq *SourcedQueue[T]) WithBackoff(b func(int) time.Duration) *SourcedQueue[T] {
+func (sq *PersistentQueue[T]) WithBackoff(b func(int) time.Duration) *PersistentQueue[T] {
 	sq.scheduler.OnBackoffHook = func(qj queueJob[T], ctx context.Context) {
 		// attempts is incremented only when the job is re-enqueued
 		backoff := b(qj.attempts + 1)
