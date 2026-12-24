@@ -547,12 +547,8 @@ be interrupted, so it runs in the background and the `select` decides what to re
 ```go
 func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.mu.Lock()
-
-	if q.stopped() {
-		q.mu.Unlock()
-		return ErrQueueClosed
-	}
-
+	// a queue which is already closed may still have items running
+	closed := q.stopped()
 	q.draining = true
 	q.cond.Broadcast()
 	q.mu.Unlock()
@@ -568,8 +564,8 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		// closed before every item was processed
-		if q.isStopped() && q.pendingJobs.Load() > 0 {
+		// closed before the drain, or before every item was processed
+		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
 			return ErrQueueClosed
 		}
 		return nil
@@ -589,7 +585,7 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 - The deferred `Close()` covers every path: it releases the context after a successful
   drain and forces the stop on timeout.
 - `ErrQueueClosed` is returned if something else stopped the queue before the drain
-  finished, such as cancelling the `Serve` context.
+  finished, such as cancelling the `Serve` context. It still waits for the running items.
 
 That draining state is what separates this shutdown from a hard close: the queue accepts
 no *new* work but finishes the work it already committed to, including retries.

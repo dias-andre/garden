@@ -394,6 +394,8 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 //
 // Returns an error if the context deadline is exceeded before all items are processed.
 // If the deadline is exceeded, Close() is called to force shutdown and return the error.
+// ErrQueueClosed means the queue was closed before the drain finished; it is
+// returned only after the running items finish.
 //
 // Example:
 //
@@ -404,12 +406,8 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 //	}
 func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.mu.Lock()
-
-	if q.stopped() {
-		q.mu.Unlock()
-		return ErrQueueClosed
-	}
-
+	// a queue which is already closed may still have items running
+	closed := q.stopped()
 	q.draining = true
 	q.cond.Broadcast()
 	q.mu.Unlock()
@@ -425,8 +423,8 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		// closed before every item was processed
-		if q.isStopped() && q.pendingJobs.Load() > 0 {
+		// closed before the drain, or before every item was processed
+		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
 			return ErrQueueClosed
 		}
 		return nil

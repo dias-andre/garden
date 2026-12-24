@@ -304,17 +304,17 @@ func (sq *PersistentQueue[T]) Shutdown(ctx context.Context) error {
 // items have succeeded or failed.
 //
 // If ctx is done first, the queue is closed as in Shutdown and ctx.Err() is
-// returned. ErrQueueClosed means it was closed before the drain finished.
+// returned. ErrQueueClosed means it was closed before the drain finished; it is
+// returned only after the running items finish.
 func (sq *PersistentQueue[T]) DrainAndShutdown(ctx context.Context) error {
-	if err := sq.source.enableDraining(); err != nil {
-		return err
-	}
+	// a queue which is already closed may still have items running
+	closed := sq.source.enableDraining() != nil
 	// the source is closed on every path, which also releases the context
 	defer sq.source.close()
 
 	select {
 	case <-sq.wait():
-		if sq.source.abandoned() {
+		if closed || sq.source.abandoned() {
 			return ErrQueueClosed
 		}
 		return nil

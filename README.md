@@ -363,7 +363,8 @@ context deadline. Items not yet dispatched are discarded. Returns `ctx.Err()` on
 
 Gracefully processes every remaining item before stopping the workers. New `Push()` calls
 are rejected with `ErrQueueDraining`. Returns `ctx.Err()` if the deadline expires before
-the drain completes.
+the drain completes. If the queue was closed first, it waits for the running items and
+returns `ErrQueueClosed`.
 
 ## PersistentQueue API
 
@@ -414,7 +415,7 @@ starts. The remaining items stay pending. Returns `ctx.Err()` if `ctx` is done f
 
 Rejects new items and waits until all accepted ones succeed or fail. Returns `ctx.Err()`
 on timeout, closing the queue, or `ErrQueueClosed` if it was closed before the drain
-finished. Call it after `Serve`: without workers, nothing is processed.
+finished, after the running items finish. Call it after `Serve`: without workers, nothing is processed.
 
 ## FAQ
 
