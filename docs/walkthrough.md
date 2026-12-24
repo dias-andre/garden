@@ -394,6 +394,8 @@ Four details are easy to miss:
 ## Rate limiting
 
 ```go
+const burstWindow = 10 * time.Millisecond
+
 type RateLimiter struct {
 	mu         sync.Mutex
 	tokens     float64
@@ -403,10 +405,18 @@ type RateLimiter struct {
 }
 
 func NewRateLimiter(limit int, interval time.Duration) *RateLimiter {
+	// a zero rate would make Wait compute an overflowing delay and not wait at all
+	if limit <= 0 || interval <= 0 {
+		panic("garden: rate limit items and interval must be positive")
+	}
 	rate := float64(limit) / interval.Seconds()
+	// The bucket holds a single token, so starts are spaced out instead of coming
+	// in a burst of limit followed by the refill. At high rates it holds 10ms
+	// worth of tokens, or the lateness of the timers would lower the throughput.
+	burst := max(1, rate*burstWindow.Seconds())
 	return &RateLimiter{
-		tokens:     float64(limit),
-		maxTokens:  float64(limit),
+		tokens:     burst,
+		maxTokens:  burst,
 		fillRate:   rate,
 		lastUpdate: time.Now(),
 	}
@@ -451,7 +461,9 @@ func (r *RateLimiter) Wait(ctx context.Context) error {
 
 The limiter lives in `internal/lib/rate_limiter.go`. This is a classic **token bucket**, and it is small enough to hold in one head:
 
-- The bucket starts full (`tokens = maxTokens = limit`).
+- The bucket holds a single token (`burst`), so a pool cannot start `limit` jobs at once
+  and then keep going as the bucket refills. Above 100 jobs per second it holds 10ms
+  worth of tokens, to absorb the lateness of the timers.
 - Before each job, the worker consumes one token. Tokens refill continuously at
   `fillRate = limit / interval` per second, capped at `maxTokens` so the bucket never
   grows beyond a full burst.
@@ -535,12 +547,8 @@ be interrupted, so it runs in the background and the `select` decides what to re
 ```go
 func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.mu.Lock()
-
-	if q.stopped() {
-		q.mu.Unlock()
-		return ErrQueueClosed
-	}
-
+	// a queue which is already closed may still have items running
+	closed := q.stopped()
 	q.draining = true
 	q.cond.Broadcast()
 	q.mu.Unlock()
@@ -556,8 +564,8 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		// closed before every item was processed
-		if q.isStopped() && q.pendingJobs.Load() > 0 {
+		// closed before the drain, or before every item was processed
+		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
 			return ErrQueueClosed
 		}
 		return nil
@@ -577,7 +585,7 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 - The deferred `Close()` covers every path: it releases the context after a successful
   drain and forces the stop on timeout.
 - `ErrQueueClosed` is returned if something else stopped the queue before the drain
-  finished, such as cancelling the `Serve` context.
+  finished, such as cancelling the `Serve` context. It still waits for the running items.
 
 That draining state is what separates this shutdown from a hard close: the queue accepts
 no *new* work but finishes the work it already committed to, including retries.

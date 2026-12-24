@@ -332,3 +332,115 @@ func TestQueue_ShutdownWithoutServe(t *testing.T) {
 		t.Fatalf("shutdown err: %v", err)
 	}
 }
+
+func TestInvalidConfiguration(t *testing.T) {
+	worker := func(int) error { return nil }
+	hooks := garden.PersistentHooks[int]{
+		CommitPending: mockCommitPending,
+		CommitSuccess: mockCommitSuccess,
+	}
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s: expected a panic", name)
+			}
+		}()
+		fn()
+	}
+
+	for _, count := range []int{0, -1} {
+		if _, err := garden.NewPersistentQueue(worker, count, hooks); err == nil {
+			t.Errorf("count %d: expected an error", count)
+		}
+		mustPanic("NewQueue", func() { garden.NewQueue(worker, count) })
+	}
+
+	persistent, err := garden.NewPersistentQueue(worker, 1, hooks)
+	if err != nil {
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
+	}
+	for _, limit := range []struct {
+		items    int
+		interval time.Duration
+	}{{0, time.Second}, {-1, time.Second}, {1, 0}, {1, -time.Second}} {
+		mustPanic("Queue.WithRateLimit", func() {
+			garden.NewQueue(worker, 1).WithRateLimit(limit.items, limit.interval)
+		})
+		mustPanic("PersistentQueue.WithRateLimit", func() {
+			persistent.WithRateLimit(limit.items, limit.interval)
+		})
+	}
+}
+
+func TestQueue_RateLimitHasNoInitialBurst(t *testing.T) {
+	var started atomic.Int64
+	q := garden.NewQueue(func(int) error {
+		started.Add(1)
+		return nil
+	}, 8).WithRateLimit(10, time.Second)
+	for i := range 40 {
+		_ = q.Push(i)
+	}
+	q.Serve(t.Context())
+
+	time.Sleep(950 * time.Millisecond)
+	if n := started.Load(); n > 10 {
+		t.Errorf("%d items started in the first second, limit is 10", n)
+	}
+	if err := q.Shutdown(t.Context()); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+}
+
+// A drain called after the queue was closed must still wait for running items.
+func TestDrainAfterCloseWaitsForRunningItems(t *testing.T) {
+	type queue interface {
+		Push(int) error
+		Serve(context.Context)
+		DrainAndShutdown(context.Context) error
+	}
+	for name, create := range map[string]func(func(int) error) queue{
+		"queue": func(fn func(int) error) queue { return garden.NewQueue(fn, 1) },
+		"persistent queue": func(fn func(int) error) queue {
+			q, err := garden.NewPersistentQueue(fn, 1, garden.PersistentHooks[int]{
+				CommitPending: mockCommitPending,
+				CommitSuccess: mockCommitSuccess,
+			})
+			if err != nil {
+				t.Fatalf("failed to create PersistentQueue, err: %v", err)
+			}
+			return q
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			q := create(func(int) error {
+				close(started)
+				<-release
+				return nil
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			q.Serve(ctx)
+			_ = q.Push(1)
+			<-started
+			cancel()
+
+			waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelWait()
+			drained := make(chan error, 1)
+			go func() { drained <- q.DrainAndShutdown(waitCtx) }()
+			select {
+			case err := <-drained:
+				t.Fatalf("drain returned with an item running, err: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+			if err := <-drained; !errors.Is(err, garden.ErrQueueClosed) {
+				t.Errorf("drain err=%v, want ErrQueueClosed", err)
+			}
+		})
+	}
+}

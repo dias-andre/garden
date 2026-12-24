@@ -11,6 +11,11 @@ this is not the tool. If you need a clean way to fan out work across a few worke
 a script, a CLI, a small service, or a side project, garden gets the job done with zero
 dependencies.
 
+[garden-send](https://github.com/dias-andre/garden-send) is a proof of concept built on
+garden: it sends an e-mail campaign and uses `PersistentQueue` to keep the delivery state
+of each recipient in PostgreSQL. It was the library's first test from the outside, and
+the problems it found with configuration, rate limiting and draining have been fixed.
+
 ## Installation
 
 ```
@@ -310,7 +315,7 @@ will be queued twice.
 ### `NewQueue[T any](fn WorkerFn[T], count int) *Queue[T]`
 
 Creates a new queue. `fn` is the function each worker calls for every item. `count` is
-the number of worker goroutines.
+the number of worker goroutines, and `NewQueue` panics if it is not positive.
 
 ### `(*Queue).WithRetries(r int) *Queue[T]`
 
@@ -331,8 +336,10 @@ No-op by default.
 
 ### `(*Queue).WithRateLimit(items int, interval time.Duration) *Queue[T]`
 
-Limits processing to `items` jobs per `interval` across the whole pool. Implemented with
+Limits processing to `items` jobs per `interval` across the whole pool. Starts are spread
+over the interval (`10` per second means one every 100ms). Implemented with
 a token-bucket limiter; workers wait on the bucket before each job. Cancellation-aware.
+Panics if `items` or `interval` is not positive.
 
 ### `Push(item T) error`
 
@@ -361,14 +368,15 @@ context deadline. Items not yet dispatched are discarded. Returns `ctx.Err()` on
 
 Gracefully processes every remaining item before stopping the workers. New `Push()` calls
 are rejected with `ErrQueueDraining`. Returns `ctx.Err()` if the deadline expires before
-the drain completes.
+the drain completes. If the queue was closed first, it waits for the running items and
+returns `ErrQueueClosed`.
 
 ## PersistentQueue API
 
 ### `NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error)`
 
-Creates a queue which runs `fn` with `count` workers. Returns an error if
-`CommitPending` or `CommitSuccess` is missing.
+Creates a queue which runs `fn` with `count` workers. Returns an error if `count` is not
+positive, or if `CommitPending` or `CommitSuccess` is missing.
 
 ### `PersistentHooks[T]`
 
@@ -412,7 +420,7 @@ starts. The remaining items stay pending. Returns `ctx.Err()` if `ctx` is done f
 
 Rejects new items and waits until all accepted ones succeed or fail. Returns `ctx.Err()`
 on timeout, closing the queue, or `ErrQueueClosed` if it was closed before the drain
-finished. Call it after `Serve`: without workers, nothing is processed.
+finished, after the running items finish. Call it after `Serve`: without workers, nothing is processed.
 
 ## FAQ
 
@@ -437,9 +445,10 @@ retry about to run, starting at `1`, and `OnDeadLetter` receives the number of r
 made, here `3`.
 
 **Q: Can I rate limit the workers?**
-Yes, with `WithRateLimit(items, interval)`. It raises a global cap -- no more than
-`items` jobs start within each `interval`, regardless of how many workers there are. The
-limiter is a token bucket and is cancellation-aware.
+Yes, with `WithRateLimit(items, interval)`. It is a global cap, regardless of how many
+workers there are, and job starts are spread over the `interval`. Above 100 jobs per
+second it may be exceeded by about 1%. The limiter is a token bucket and is
+cancellation-aware.
 
 **Q: What is the channel capacity and can I change it?**
 The dispatch channel has a fixed capacity of 100. This is hardcoded. For a garden-sized

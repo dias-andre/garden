@@ -218,7 +218,12 @@ func (q *Queue[T]) startDispatcher(ctx context.Context) {
 // Example:
 //
 //	q := garden.NewQueue[Email](sendEmail, 4)
+//
+// NewQueue panics if count is not positive.
 func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
+	if count <= 0 {
+		panic("garden: worker count must be positive")
+	}
 	q := &Queue[T]{}
 	q.cond = sync.NewCond(&q.mu)
 	q.workerFn = fn
@@ -254,6 +259,9 @@ func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[
 	return q
 }
 
+// WithRateLimit caps the whole pool at items jobs per interval. Starts are
+// spread over the interval instead of coming in a burst. It panics if items or
+// interval is not positive.
 func (q *Queue[T]) WithRateLimit(items int, interval time.Duration) *Queue[T] {
 	// q.rateLimitItems = items
 	// q.rateLimitInterval = interval
@@ -386,6 +394,8 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 //
 // Returns an error if the context deadline is exceeded before all items are processed.
 // If the deadline is exceeded, Close() is called to force shutdown and return the error.
+// ErrQueueClosed means the queue was closed before the drain finished; it is
+// returned only after the running items finish.
 //
 // Example:
 //
@@ -396,12 +406,8 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 //	}
 func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.mu.Lock()
-
-	if q.stopped() {
-		q.mu.Unlock()
-		return ErrQueueClosed
-	}
-
+	// a queue which is already closed may still have items running
+	closed := q.stopped()
 	q.draining = true
 	q.cond.Broadcast()
 	q.mu.Unlock()
@@ -417,8 +423,8 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		// closed before every item was processed
-		if q.isStopped() && q.pendingJobs.Load() > 0 {
+		// closed before the drain, or before every item was processed
+		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
 			return ErrQueueClosed
 		}
 		return nil
