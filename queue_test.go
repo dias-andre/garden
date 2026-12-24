@@ -136,6 +136,7 @@ func TestQueue_RateLimit(t *testing.T) {
 
 func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 	var deadletter []int
+	var retries int
 	processedMap := make(map[int]int)
 
 	var mu sync.Mutex
@@ -151,7 +152,8 @@ func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 		WithBackoff(func(_ int) time.Duration {
 			return 500 * time.Millisecond
 		}).
-		OnDeadLetter(func(item int, err error, attempts int) {
+		OnDeadLetter(func(item int, err error, n int) {
+			retries = n
 			deadletter = append(deadletter, item)
 		})
 
@@ -188,6 +190,10 @@ func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 		if item%2 != 0 && count != 1 {
 			t.Errorf("odd item %d was processed %d times, expected exactly 1 (no retries)", item, count)
 		}
+	}
+
+	if retries != 2 {
+		t.Errorf("OnDeadLetter got %d retries, want 2", retries)
 	}
 
 	if len(deadletter) != 1 {

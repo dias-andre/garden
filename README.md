@@ -66,8 +66,8 @@ q := garden.NewQueue(sendEmail, 4). // sendEmail(item Email) error
  WithBackoff(func(attempt int) time.Duration {
   return time.Duration(1<<attempt) * time.Second // 1s, 2s, 4s
  }).
- OnDeadLetter(func(item Email, err error, attempts int) {
-  log.Printf("email %q failed after %d attempts: %v", item.Subject, attempts, err)
+ OnDeadLetter(func(item Email, err error, retries int) {
+  log.Printf("email %q failed after %d retries: %v", item.Subject, retries, err)
  })
 ```
 
@@ -269,7 +269,8 @@ and returns the `time.Duration` to sleep. Defaults to no delay.
 ### `(*Queue).OnDeadLetter(dt DeadLetterFn[T]) *Queue[T]`
 
 Sets the handler called when an item exhausts all retries. `DeadLetterFn` receives the
-item, the last error, and the total number of attempts. No-op by default.
+item, the last error, and the number of retries made (`0` if the item ran only once).
+No-op by default.
 
 ### `(*Queue).WithRateLimit(items int, interval time.Duration) *Queue[T]`
 
@@ -323,8 +324,9 @@ error is silently dropped if no handler is set). Without retries, the dead-lette
 runs immediately on the first failure.
 
 **Q: How many times will a job be attempted with `WithRetries(3)`?**
-Four: the initial attempt plus three retries. The retry count passed to `WithBackoff` and
-`OnDeadLetter` starts at `1` for the first attempt after the initial failure.
+Four: the initial attempt plus three retries. `WithBackoff` receives the number of the
+retry about to run, starting at `1`, and `OnDeadLetter` receives the number of retries
+made, here `3`.
 
 **Q: Can I rate limit the workers?**
 Yes, with `WithRateLimit(items, interval)`. It raises a global cap -- no more than

@@ -9,7 +9,7 @@ understand *why* each piece exists.
 ```go
 type (
 	WorkerFn[T any]     func(item T) error
-	DeadLetterFn[T any] func(item T, err error, attempts int)
+	DeadLetterFn[T any] func(item T, err error, retries int)
 	BackoffFn           func(int) time.Duration
 )
 ```
@@ -19,8 +19,8 @@ Three function types define the whole knobs surface of the library:
 - `WorkerFn` -- the actual work. It receives one item and returns an error when the
   work failed. The error is what drives the retry logic.
 - `DeadLetterFn` -- a sink for work that never succeeded. Called with the item, the
-  last error, and how many attempts were made in total.
-- `BackoffFn` -- maps the attempt number to how long to sleep before trying again.
+  last error, and how many retries were made.
+- `BackoffFn` -- maps the retry number to how long to sleep before trying again.
 
 They are mutually independent so you can configure retries without a backoff, or a
 dead-letter handler without retries, and everything still works.
@@ -372,16 +372,15 @@ This is the heart of the retry behaviour. Walk it case by case:
   separate retry channel, no infinite loop in the worker; the job rides the normal
   pipeline again.
 - **Failure, exhausted** (`attempts >= maxRetries`, or retries never enabled): the
-  dead-letter handler is invoked with the item, the last error, and the total attempts,
+  dead-letter handler is invoked with the item, the last error, and the number of retries,
   `pendingJobs--`, and the job is dropped.
 
 Four details are easy to miss:
 
 1. **The counting semantics.** With `WithRetries(3)`, a job runs at most 4 times:
    attempts 0, 1, and 2 pass the `< 3` check (each followed by one re-queue), and the
-   4th run -- `attempts == 3` -- falls through to the dead-letter path. The attempt
-   number reported to `OnDeadLetter` is therefore "how many tries happened", matching
-   intuition.
+   4th run -- `attempts == 3` -- falls through to the dead-letter path. Despite its name,
+   `attempts` counts retries, so `OnDeadLetter` receives `3` after those 4 runs.
 2. **`retriesEnabled` gates the whole path.** Unlike older versions where `maxRetries`
    alone decided, retrying now requires an explicit `WithRetries` call. A job pushed to a
    queue that never called `WithRetries` fails straight into the dead-letter handler.

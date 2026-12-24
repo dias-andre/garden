@@ -26,7 +26,7 @@ type (
 	// WorkerFn is the function type that processes items from queue.
 	// It should return an error if processing fails (which may trigger retries).
 	WorkerFn[T any]     func(item T) error
-	DeadLetterFn[T any] func(item T, err error, attempts int)
+	DeadLetterFn[T any] func(item T, err error, retries int)
 	BackoffFn           func(int) time.Duration
 )
 
@@ -227,7 +227,8 @@ func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
 }
 
 // WithRetries configures the maximum number of retry attempts for failed items.
-// Default is 0 (no retries). The first attempt counts as attempts 1.
+// Default is 0 (no retries). The first attempt is not a retry, so an item runs
+// at most r+1 times.
 //
 // Example:
 // q := garden.NewQueue[Email](sendEmail, 4)
@@ -246,7 +247,9 @@ func (q *Queue[T]) WithBackoff(b func(int) time.Duration) *Queue[T] {
 	return q
 }
 
-func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, attempt int)) *Queue[T] {
+// OnDeadLetter sets the handler for items which failed for good. It receives the
+// last error and the number of retries made: 0 if the item ran only once.
+func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[T] {
 	q.onDeadLetterFn = dt
 	return q
 }
