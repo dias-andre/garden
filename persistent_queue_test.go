@@ -354,3 +354,48 @@ func TestPersistentQueue_HookErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestPersistentQueue_Restore(t *testing.T) {
+	var commits, successes atomic.Int64
+	var processed []int
+	sq, err := garden.NewPersistentQueue(func(i int) error {
+		processed = append(processed, i)
+		return nil
+	}, 1, garden.PersistentHooks[int]{
+		CommitPending: func(context.Context, int) error {
+			commits.Add(1)
+			return nil
+		},
+		CommitSuccess: func(context.Context, int) error {
+			successes.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	// before and after Serve
+	if err := sq.Restore(1, 2); err != nil {
+		t.Fatalf("restore err: %v", err)
+	}
+	sq.Serve(ctx)
+	if err := sq.Restore(3); err != nil {
+		t.Fatalf("restore err: %v", err)
+	}
+	if err := sq.DrainAndShutdown(ctx); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+
+	if !slices.Equal(processed, []int{1, 2, 3}) {
+		t.Errorf("processed=%v, want [1 2 3]", processed)
+	}
+	if commits.Load() != 0 || successes.Load() != 3 {
+		t.Errorf("pending commits=%d successes=%d, want 0 and 3", commits.Load(), successes.Load())
+	}
+	if err := sq.Restore(4); !errors.Is(err, garden.ErrQueueClosed) {
+		t.Errorf("restore err=%v, want ErrQueueClosed", err)
+	}
+}

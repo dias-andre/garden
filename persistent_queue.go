@@ -75,6 +75,24 @@ func (s *localSource[T]) reserve() error {
 	return nil
 }
 
+// restore queues jobs which are already committed. It accepts all or none.
+func (s *localSource[T]) restore(jobs []queueJob[T]) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped() {
+		return ErrQueueClosed
+	}
+	if s.draining {
+		return ErrQueueDraining
+	}
+	for _, job := range jobs {
+		s.fifo.Push(job)
+	}
+	s.pending += len(jobs)
+	s.cond.Broadcast()
+	return nil
+}
+
 // Done releases a pending item.
 func (s *localSource[T]) Done(queueJob[T]) {
 	s.mu.Lock()
@@ -160,6 +178,9 @@ type PersistentHooks[T any] struct {
 	OnHookError func(ctx context.Context, item T, err error)
 }
 
+// PersistentQueue is a worker pool which records the state of each item through
+// PersistentHooks. The queue stores nothing by itself and never reads from the
+// store: load pending items in your own code and hand them to Restore.
 type PersistentQueue[T any] struct {
 	workerFn  func(T) error
 	source    *localSource[T]
@@ -236,6 +257,20 @@ func (sq *PersistentQueue[T]) Push(item T) error {
 		sq.source.Done(job)
 	}
 	return nil
+}
+
+// Restore queues items which are already pending in the store, such as the ones
+// left by a previous run, without calling CommitPending. Either all items are
+// accepted or none. It can be called before or after Serve.
+//
+// The queue does not detect duplicates: an item restored twice runs twice.
+// Retries are counted again from zero.
+func (sq *PersistentQueue[T]) Restore(items ...T) error {
+	jobs := make([]queueJob[T], len(items))
+	for i, item := range items {
+		jobs[i] = queueJob[T]{item: item}
+	}
+	return sq.source.restore(jobs)
 }
 
 // Serve starts processing and returns immediately. It must be called once.
