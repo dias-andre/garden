@@ -298,3 +298,59 @@ func TestSourcedQueue_ShutdownInterruptsBackoff(t *testing.T) {
 		t.Errorf("an interrupted item was reported as failed")
 	}
 }
+
+func TestSourcedQueue_HookErrors(t *testing.T) {
+	boom := errors.New("store down")
+
+	for _, tc := range []struct {
+		name      string
+		workerErr error
+	}{
+		{name: "commit success"},
+		{name: "commit failed", workerErr: errors.New("job")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var reported, commitCtxErr error
+			commit := func(ctx context.Context) error {
+				commitCtxErr = ctx.Err()
+				return boom
+			}
+			sq, err := garden.NewSourcedQueue(func(int) error {
+				close(started)
+				<-release
+				return tc.workerErr
+			}, 1, garden.SourcedHooks[int]{
+				CommitPending: mockCommitPending,
+				CommitSuccess: func(ctx context.Context, _ int) error { return commit(ctx) },
+				CommitFailed:  func(ctx context.Context, _ int, _ error, _ int) error { return commit(ctx) },
+				OnHookError:   func(_ context.Context, _ int, err error) { reported = err },
+			})
+			if err != nil {
+				t.Fatalf("failed to create SourcedQueue, err: %v", err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sq.Serve(ctx)
+			if err := sq.Push(1); err != nil {
+				t.Fatalf("push err: %v", err)
+			}
+			<-started
+			cancel()
+			close(release)
+
+			waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelWait()
+			if err := sq.Shutdown(waitCtx); err != nil {
+				t.Fatalf("shutdown err: %v", err)
+			}
+			if commitCtxErr != nil {
+				t.Errorf("hook context was cancelled: %v", commitCtxErr)
+			}
+			if !errors.Is(reported, boom) {
+				t.Errorf("reported=%v, want it to wrap %v", reported, boom)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package garden
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -145,11 +146,17 @@ func (s *localSource[T]) EnqueueRetry(_ context.Context, job queueJob[T], err er
 	return s.pushJob(job)
 }
 
+// SourcedHooks persist the state of each item. The contexts they receive are
+// not cancelled when the queue stops, so that the last results can be saved.
 type SourcedHooks[T any] struct {
 	CommitPending func(ctx context.Context, item T) error
 	CommitSuccess func(ctx context.Context, item T) error
 
 	CommitFailed func(ctx context.Context, item T, err error, attempts int) error
+
+	// OnHookError is optional. It receives the errors returned by CommitSuccess
+	// and CommitFailed; errors from CommitPending are returned by Push.
+	OnHookError func(ctx context.Context, item T, err error)
 }
 
 type SourcedQueue[T any] struct {
@@ -186,16 +193,28 @@ func NewSourcedQueue[T any](fn func(T) error, count int, h SourcedHooks[T]) (*So
 	sq.hooks = h
 
 	sq.scheduler.OnSuccessHook = func(ctx context.Context, qj queueJob[T]) {
-		sq.hooks.CommitSuccess(ctx, qj.item)
+		ctx = context.WithoutCancel(ctx)
+		if err := sq.hooks.CommitSuccess(ctx, qj.item); err != nil {
+			sq.hookError(ctx, qj.item, fmt.Errorf("commit success: %w", err))
+		}
 	}
 
 	if sq.hooks.CommitFailed != nil {
 		sq.scheduler.OnFailureHook = func(ctx context.Context, qj queueJob[T], err error) {
-			sq.hooks.CommitFailed(ctx, qj.item, err, qj.attempts+1)
+			ctx = context.WithoutCancel(ctx)
+			if hookErr := sq.hooks.CommitFailed(ctx, qj.item, err, qj.attempts+1); hookErr != nil {
+				sq.hookError(ctx, qj.item, fmt.Errorf("commit failed: %w", hookErr))
+			}
 		}
 	}
 
 	return sq, nil
+}
+
+func (sq *SourcedQueue[T]) hookError(ctx context.Context, item T, err error) {
+	if sq.hooks.OnHookError != nil {
+		sq.hooks.OnHookError(ctx, item, err)
+	}
 }
 
 // Push commits the item as pending and queues it for processing.
