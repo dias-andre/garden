@@ -189,6 +189,9 @@ type PersistentQueue[T any] struct {
 	hooks PersistentHooks[T]
 }
 
+// NewPersistentQueue creates a queue which runs fn with count workers and records
+// the state of each item through h. It returns an error if CommitPending or
+// CommitSuccess is nil. No worker starts before Serve.
 func NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
 	if h.CommitPending == nil {
 		return nil, errors.New("CommitPending is required")
@@ -327,16 +330,23 @@ func (sq *PersistentQueue[T]) wait() <-chan struct{} {
 	return done
 }
 
+// WithRetries sets how many times a failed item is retried, so it runs at most
+// r+1 times. The default is 0. Call it before Serve.
 func (sq *PersistentQueue[T]) WithRetries(r int) *PersistentQueue[T] {
 	sq.source.maxRetries = r
 	return sq
 }
 
+// WithRateLimit caps the whole pool at items jobs per interval, allowing a burst
+// of up to items. Call it before Serve.
 func (sq *PersistentQueue[T]) WithRateLimit(items int, interval time.Duration) *PersistentQueue[T] {
 	sq.scheduler.WithRateLimit(items, interval)
 	return sq
 }
 
+// WithBackoff sets the delay before each retry. b receives the number of the retry
+// about to run, starting at 1. The worker waits during the delay. Call it before
+// Serve.
 func (sq *PersistentQueue[T]) WithBackoff(b func(int) time.Duration) *PersistentQueue[T] {
 	sq.scheduler.OnBackoffHook = func(qj queueJob[T], ctx context.Context) {
 		// attempts is incremented only when the job is re-enqueued

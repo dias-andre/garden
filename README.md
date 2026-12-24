@@ -363,6 +363,57 @@ Gracefully processes every remaining item before stopping the workers. New `Push
 are rejected with `ErrQueueDraining`. Returns `ctx.Err()` if the deadline expires before
 the drain completes.
 
+## PersistentQueue API
+
+### `NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error)`
+
+Creates a queue which runs `fn` with `count` workers. Returns an error if
+`CommitPending` or `CommitSuccess` is missing.
+
+### `PersistentHooks[T]`
+
+| Hook | Required | Called |
+|---|---|---|
+| `CommitPending(ctx, item) error` | yes | by `Push`, before the item is queued |
+| `CommitSuccess(ctx, item) error` | yes | after the worker succeeds |
+| `CommitFailed(ctx, item, err, retries) error` | no | after the last attempt fails |
+| `OnHookError(ctx, item, err)` | no | when `CommitSuccess` or `CommitFailed` returns an error |
+
+### `WithRetries(r int)`, `WithBackoff(b)`, `WithRateLimit(items, interval)`
+
+Chainable, and must be called before `Serve`. They behave as in `Queue`: at most `r`
+retries, `b` receives the retry number starting at `1`, and the rate limit applies to the
+whole pool.
+
+### `Push(item T) error`
+
+Calls `CommitPending`, then queues the item. If the hook fails, its error is returned and
+the item does not run. Returns `ErrQueueClosed` or `ErrQueueDraining`, without calling
+the hook, if the queue no longer accepts items. If the queue closes while the hook is
+running, `Push` returns `nil` and the item stays pending in the store.
+
+### `Restore(items ...T) error`
+
+Queues items which are already pending, without calling `CommitPending`. Accepts all
+items or none, and returns `ErrQueueClosed` or `ErrQueueDraining` in the latter case. It
+can be called before or after `Serve`. Duplicates are not detected.
+
+### `Serve(ctx context.Context)`
+
+Starts the workers and returns immediately. Call it once. Cancelling `ctx` closes the
+queue.
+
+### `Shutdown(ctx context.Context) error`
+
+Closes the queue: running items finish, backoffs are interrupted and nothing else
+starts. The remaining items stay pending. Returns `ctx.Err()` if `ctx` is done first.
+
+### `DrainAndShutdown(ctx context.Context) error`
+
+Rejects new items and waits until all accepted ones succeed or fail. Returns `ctx.Err()`
+on timeout, closing the queue, or `ErrQueueClosed` if it was closed before the drain
+finished. Call it after `Serve`: without workers, nothing is processed.
+
 ## FAQ
 
 **Q: Why the name "garden"?**
