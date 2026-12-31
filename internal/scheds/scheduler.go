@@ -65,6 +65,7 @@ func (s *Scheduler[T]) handleBackoff(job T) {
 func (s *Scheduler[T]) processJob(job T) {
 	err := s.WorkerFn(s.workCtx, job)
 
+	// interrupted by CancelWork: the job neither succeeded nor failed
 	if err != nil && s.workCtx.Err() != nil {
 		return
 	}
@@ -100,8 +101,9 @@ func (s *Scheduler[T]) WaitRoutines() {
 }
 
 // Start runs the dispatcher and the workers. Cancelling ctx stops them: running
-// jobs finish, and no other job is started. The Source must also make Next
-// return false once ctx is cancelled.
+// jobs finish, and no other job is started. The context given to WorkerFn keeps
+// the values of ctx and is cancelled only by CancelWork. The Source must also
+// make Next return false once ctx is cancelled.
 func (s *Scheduler[T]) Start(ctx context.Context) {
 	s.workCtx, s.workCancel = context.WithCancel(context.WithoutCancel(ctx))
 	s.ctx = ctx
@@ -139,6 +141,9 @@ func (s *Scheduler[T]) Start(ctx context.Context) {
 	}
 }
 
+// CancelWork cancels the context of the running jobs. It does not stop the
+// scheduler, so cancel the context given to Start first. It does nothing if
+// Start was not called.
 func (s *Scheduler[T]) CancelWork() {
 	if s.workCancel != nil {
 		s.workCancel()

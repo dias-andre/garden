@@ -25,6 +25,12 @@ var (
 type (
 	// WorkerFn is the function type that processes items from queue.
 	// It should return an error if processing fails (which may trigger retries).
+	//
+	// ctx keeps the values of the Serve context, but not its cancellation: it is
+	// cancelled only when the deadline of Shutdown or DrainAndShutdown expires.
+	// Cancellation is cooperative, so a function which ignores ctx keeps running.
+	// An error returned after ctx is cancelled counts as an interruption: the item
+	// is not retried nor sent to the dead letter handler.
 	WorkerFn[T any]     func(context.Context, T) error
 	DeadLetterFn[T any] func(item T, err error, retries int)
 	BackoffFn           func(int) time.Duration
@@ -133,6 +139,7 @@ func (q *Queue[T]) popJob() (queueJob[T], bool) {
 func (q *Queue[T]) processJob(job queueJob[T]) {
 	err := q.workerFn(q.workCtx, job.item)
 
+	// interrupted by the queue: the item neither succeeded nor failed
 	if err != nil && q.workCtx.Err() != nil {
 		return
 	}
@@ -230,7 +237,8 @@ func (q *Queue[T]) cancelWork() {
 //
 // Example:
 //
-//	q := garden.NewQueue[Email](sendEmail, 4)
+//	// func sendEmail(ctx context.Context, e Email) error
+//	q := garden.NewQueue(sendEmail, 4)
 //
 // NewQueue panics if count is not positive.
 func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
@@ -276,8 +284,6 @@ func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[
 // spread over the interval instead of coming in a burst. It panics if items or
 // interval is not positive.
 func (q *Queue[T]) WithRateLimit(items int, interval time.Duration) *Queue[T] {
-	// q.rateLimitItems = items
-	// q.rateLimitInterval = interval
 	q.rateLimiter = lib.NewRateLimiter(items, interval)
 	q.useRateLimit = true
 	return q
@@ -334,9 +340,9 @@ func (q *Queue[T]) Close() {
 // a dispatcher that pulls items from the queue and sends them to workers.
 // Workers will continue processing until the queue is closed or the context is cancelled.
 //
-// Cancelling ctx closes the queue, as Close does: running items finish and the
-// remaining ones are discarded. To process them all, call DrainAndShutdown
-// without cancelling ctx first.
+// Cancelling ctx closes the queue, as Close does: running items finish, since
+// their context is not cancelled, and the remaining ones are discarded. To
+// process them all, call DrainAndShutdown without cancelling ctx first.
 //
 // Serve is non-blocking and returns immediately. Call Shutdown() or DrainAndShutdown()
 // to stop the workers.
@@ -375,7 +381,8 @@ func (q *Queue[T]) Serve(ctx context.Context) {
 // Items not yet dispatched to workers are discarded.
 // Push() will return ErrQueueClosed after this call.
 //
-// Returns an error if the context deadline is exceeded before workers stop.
+// If ctx is done first, the context of the running items is cancelled and
+// ctx.Err() is returned without waiting for them to return.
 // Use DrainAndShutdown for graceful shutdown that processes remaining items.
 //
 // Example:
@@ -407,8 +414,9 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 // It enters draining mode, which rejects new Push() calls but continues processing
 // items already in the queue. Workers stop only after all items are processed.
 //
-// Returns an error if the context deadline is exceeded before all items are processed.
-// If the deadline is exceeded, Close() is called to force shutdown and return the error.
+// If ctx is done before all items are processed, the queue is closed, the context
+// of the running items is cancelled and ctx.Err() is returned without waiting
+// for them to return.
 // ErrQueueClosed means the queue was closed before the drain finished; it is
 // returned only after the running items finish.
 //
@@ -427,9 +435,6 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.cond.Broadcast()
 	q.mu.Unlock()
 
-	// the queue is closed on every path, which also releases the context
-	// defer q.Close()
-
 	done := make(chan struct{})
 	go func() {
 		q.workersWG.Wait()
@@ -445,7 +450,7 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 		q.Close()
 		return nil
 	case <-ctx.Done():
-		// the queue is closed on every path, which also releases the context
+		// closed first, so that a freed worker does not start another item
 		q.Close()
 		q.cancelWork()
 		return ctx.Err()

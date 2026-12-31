@@ -190,8 +190,10 @@ type PersistentQueue[T any] struct {
 }
 
 // NewPersistentQueue creates a queue which runs fn with count workers and records
-// the state of each item through h. It returns an error if count is not positive
-// or if CommitPending or CommitSuccess is nil. No worker starts before Serve.
+// the state of each item through h. The context received by fn is described in
+// WorkerFn; an interrupted item gets no commit, so it stays pending. It returns
+// an error if count is not positive or if CommitPending or CommitSuccess is nil.
+// No worker starts before Serve.
 func NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
 	if count <= 0 {
 		return nil, errors.New("count must be positive")
@@ -280,7 +282,8 @@ func (sq *PersistentQueue[T]) Restore(items ...T) error {
 }
 
 // Serve starts processing and returns immediately. It must be called once.
-// Cancelling ctx has the same effect as Shutdown, without waiting.
+// Cancelling ctx closes the queue: running items finish, since their context is
+// not cancelled, and no other item is started.
 func (sq *PersistentQueue[T]) Serve(ctx context.Context) {
 	sq.scheduler.Start(sq.source.start(ctx))
 }
@@ -289,7 +292,8 @@ func (sq *PersistentQueue[T]) Serve(ctx context.Context) {
 // interrupted and no other item is started. Unprocessed items are not reported
 // as failed, so they remain pending in the store.
 //
-// It waits for the running items until ctx is done.
+// It waits for the running items until ctx is done. Then their context is
+// cancelled and ctx.Err() is returned without waiting for them to return.
 func (sq *PersistentQueue[T]) Shutdown(ctx context.Context) error {
 	sq.source.close()
 	select {
@@ -304,15 +308,12 @@ func (sq *PersistentQueue[T]) Shutdown(ctx context.Context) error {
 // DrainAndShutdown rejects new items and closes the queue once all accepted
 // items have succeeded or failed.
 //
-// If ctx is done first, the queue is closed as in Shutdown and ctx.Err() is
-// returned. ErrQueueClosed means it was closed before the drain finished; it is
-// returned only after the running items finish.
+// If ctx is done first, the queue is closed, the context of the running items is
+// cancelled and ctx.Err() is returned. ErrQueueClosed means it was closed before
+// the drain finished; it is returned only after the running items finish.
 func (sq *PersistentQueue[T]) DrainAndShutdown(ctx context.Context) error {
 	// a queue which is already closed may still have items running
 	closed := sq.source.enableDraining() != nil
-	// the source is closed on every path, which also releases the context
-	// defer sq.source.close()
-
 	select {
 	case <-sq.wait():
 		if closed || sq.source.abandoned() {
@@ -321,7 +322,7 @@ func (sq *PersistentQueue[T]) DrainAndShutdown(ctx context.Context) error {
 		sq.source.close()
 		return nil
 	case <-ctx.Done():
-		// the source is closed on every path, which also releases the context
+		// closed first, so that a freed worker does not start another item
 		sq.source.close()
 		sq.scheduler.CancelWork()
 		return ctx.Err()
