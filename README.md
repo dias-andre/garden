@@ -329,8 +329,10 @@ if err := q.Push(newEmail); err != nil { // calls CommitPending, then queues
 
 `WithRetries`, `WithBackoff` and `WithRateLimit` work as in `Queue`.
 
-- `CommitPending` and `CommitSuccess` are required. Without `CommitFailed`, failed items
-  stay pending in your store and would be restored again.
+- `CommitSuccess` is required. Without `CommitFailed`, failed items stay pending in your
+  store and would be restored again.
+- `CommitPending` can be left out if the queue is fed only by `Restore`. `Push` returns
+  an error without it.
 - Workers call the hooks concurrently, so they must be safe for that.
 - When the queue stops, running items finish. The others get no commit and stay pending,
   as do the ones interrupted by an expired deadline.
@@ -424,13 +426,13 @@ the queue was closed first, it waits for the running items and returns `ErrQueue
 ### `NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error)`
 
 Creates a queue which runs `fn` with `count` workers. Returns an error if `count` is not
-positive, or if `CommitPending` or `CommitSuccess` is missing.
+positive, or if `CommitSuccess` is missing.
 
 ### `PersistentHooks[T]`
 
 | Hook | Required | Called |
 |---|---|---|
-| `CommitPending(ctx, item) error` | yes | by `Push`, before the item is queued |
+| `CommitPending(ctx, item) error` | only for `Push` | by `Push`, before the item is queued |
 | `CommitSuccess(ctx, item) error` | yes | after the worker succeeds |
 | `CommitFailed(ctx, item, err, retries) error` | no | after the last attempt fails |
 | `OnHookError(ctx, item, err)` | no | when `CommitSuccess` or `CommitFailed` returns an error |

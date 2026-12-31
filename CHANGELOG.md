@@ -10,6 +10,8 @@ may change the API.
 ### Added
 
 - `Permanent` marks an error which must not be retried.
+- `CommitPending` is now optional. Without it `Push` returns an error, and the queue is
+  fed by `Restore`.
 
 ### Changed
 

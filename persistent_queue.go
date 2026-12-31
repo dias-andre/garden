@@ -10,6 +10,8 @@ import (
 // PersistentHooks persist the state of each item. The contexts they receive are
 // not cancelled when the queue stops, so that the last results can be saved.
 type PersistentHooks[T any] struct {
+	// CommitPending is optional for a queue which is fed only by Restore. Push
+	// returns an error without it.
 	CommitPending func(ctx context.Context, item T) error
 	CommitSuccess func(ctx context.Context, item T) error
 
@@ -32,14 +34,11 @@ type PersistentQueue[T any] struct {
 // NewPersistentQueue creates a queue which runs fn with count workers and records
 // the state of each item through h. The context received by fn is described in
 // WorkerFn; an interrupted item gets no commit, so it stays pending. It returns
-// an error if count is not positive or if CommitPending or CommitSuccess is nil.
+// an error if count is not positive or if CommitSuccess is nil.
 // No worker starts before Serve.
 func NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
 	if count <= 0 {
 		return nil, errors.New("count must be positive")
-	}
-	if h.CommitPending == nil {
-		return nil, errors.New("CommitPending is required")
 	}
 	if h.CommitSuccess == nil {
 		return nil, errors.New("CommitSuccess is required")
@@ -74,8 +73,12 @@ func (sq *PersistentQueue[T]) hookError(ctx context.Context, item T, err error) 
 
 // Push commits the item as pending and queues it for processing.
 //
-// CommitPending is not called if the queue is already closed or draining.
+// CommitPending is not called if the queue is already closed or draining. Push
+// fails without that hook, so that nothing is queued unrecorded.
 func (sq *PersistentQueue[T]) Push(item T) error {
+	if sq.hooks.CommitPending == nil {
+		return errors.New("Push requires the CommitPending hook")
+	}
 	source := sq.engine.source
 	if err := source.reserve(); err != nil {
 		return err

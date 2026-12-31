@@ -29,14 +29,6 @@ pointed out separately.
   (`PersistentQueue` only). `CommitSuccess` keeps its signature.
 - **Breaks API:** no.
 
-### Optional `CommitPending`
-
-- **Applies to:** `PersistentQueue`
-- **Problem:** it is required even when the queue is only fed by `Restore`.
-- **Idea:** accept a nil hook, and make `Push` return an error without it, so that nothing
-  is queued unrecorded.
-- **Breaks API:** no.
-
 ### Documentation
 
 - **Applies to:** `PersistentQueue`
