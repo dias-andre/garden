@@ -8,7 +8,7 @@ understand *why* each piece exists.
 
 ```go
 type (
-	WorkerFn[T any]     func(item T) error
+	WorkerFn[T any]     func(context.Context, T) error
 	DeadLetterFn[T any] func(item T, err error, retries int)
 	BackoffFn           func(int) time.Duration
 )
@@ -16,8 +16,8 @@ type (
 
 Three function types define the whole knobs surface of the library:
 
-- `WorkerFn` -- the actual work. It receives one item and returns an error when the
-  work failed. The error is what drives the retry logic.
+- `WorkerFn` -- the actual work. It receives a context and one item, and returns an
+  error when the work failed. The error is what drives the retry logic.
 - `DeadLetterFn` -- a sink for work that never succeeded. Called with the item, the
   last error, and how many retries were made.
 - `BackoffFn` -- maps the retry number to how long to sleep before trying again.
@@ -54,10 +54,12 @@ type Queue[T any] struct {
 
 	internalCtx       context.Context
 	internalCtxCancel context.CancelFunc
+	workCtx           context.Context
+	workCancel        context.CancelFunc
 
 	jobs        []queueJob[T]
 	pendingJobs atomic.Int64
-	workerFn    func(item T) error
+	workerFn    func(context.Context, T) error
 	workerCount int
 
 	retriesEnabled bool
@@ -81,7 +83,8 @@ The struct mixes a few concerns:
    chainable `With*` methods.
 4. **The lifecycle plumbing**: `closed`/`draining` (two flavours of "no more pushes",
    read and written under `mu`) and `internalCtx`/`internalCtxCancel`, the queue's own
-   context derived from the caller's `Serve(ctx)` context.
+   context derived from the caller's `Serve(ctx)` context. A second pair,
+   `workCtx`/`workCancel`, is the context handed to the workers.
 5. **The bookkeeping**: `pendingJobs` (`atomic.Int64`), which counts how many *fresh*
    jobs are still outstanding -- this is what lets the dispatcher distinguish "the
    buffer is empty" from "the buffer is empty but retries are about to be re-queued".
@@ -90,6 +93,9 @@ The struct mixes a few concerns:
 
 ```go
 func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
+	if count <= 0 {
+		panic("garden: worker count must be positive")
+	}
 	q := &Queue[T]{}
 	q.cond = sync.NewCond(&q.mu)
 	q.workerFn = fn
@@ -99,7 +105,8 @@ func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
 ```
 
 A queue starts inert -- no goroutines are spawned until `Serve`. `NewQueue` only stores
-the worker function and the pool size. `sync.NewCond(&q.mu)` binds the condition variable
+the worker function and the pool size, and panics if the size is not positive.
+`sync.NewCond(&q.mu)` binds the condition variable
 to the same mutex that protects `jobs`, which is required for `Wait`/`Broadcast` to work.
 
 ```go
@@ -284,7 +291,7 @@ The `select` makes the dispatcher cancellation-aware as well: if the context is 
 returns, `defer close(q.dispatchedItems)` closes the channel, which terminates every
 worker's `for job := range` loop.
 
-`q.workersWG.Go` (the `WaitGroup.Go` helper added in Go 1.22) registers and runs the
+`q.workersWG.Go` (the `WaitGroup.Go` helper added in Go 1.25) registers and runs the
 function in a goroutine, so `workersWG.Wait()` covers the dispatcher too.
 
 ```go
@@ -320,7 +327,13 @@ channel, discarding the jobs that were already dispatched to it.
 
 ```go
 func (q *Queue[T]) processJob(job queueJob[T]) {
-	err := q.workerFn(job.item)
+	err := q.workerFn(q.workCtx, job.item)
+
+	// interrupted by the queue: the item neither succeeded nor failed
+	if err != nil && q.workCtx.Err() != nil {
+		return
+	}
+
 	if err != nil {
 		if job.attempts < q.maxRetries && q.retriesEnabled {
 			backoff := time.Duration(0)
@@ -363,6 +376,8 @@ func (q *Queue[T]) processJob(job queueJob[T]) {
 
 This is the heart of the retry behaviour. Walk it case by case:
 
+- **Interrupted** (an error returned after `workCtx` was cancelled): the item is neither
+  retried nor sent to the dead-letter handler. It failed because the queue stopped it.
 - **Success** (`err == nil`): `pendingJobs--` and the worker moves on. The job is gone
   from the queue.
 - **Failure, retries left** (`attempts < maxRetries` **and** `retriesEnabled`): the
@@ -485,6 +500,7 @@ func (q *Queue[T]) Serve(ctx context.Context) {
 	q.mu.Lock()
 	q.internalCtx = newCtx
 	q.internalCtxCancel = newCancel
+	q.workCtx, q.workCancel = context.WithCancel(context.WithoutCancel(q.internalCtx))
 	q.mu.Unlock()
 	// wakes the dispatcher when ctx is cancelled
 	context.AfterFunc(newCtx, q.Close)
@@ -500,10 +516,14 @@ func (q *Queue[T]) Serve(ctx context.Context) {
 1. **Derive the internal context.** The dispatcher, workers, backoff sleeps, and rate
    limiter all observe `internalCtx`, a child of the caller's `ctx`. It is stored under
    `mu` because `Push` reads it.
-2. **Register `Close` with `context.AfterFunc`**, so cancelling the context also wakes a
+2. **Derive the worker context.** `workCtx` is what `workerFn` receives. It comes from
+   `context.WithoutCancel`, so it keeps the values of `ctx` but not its cancellation or
+   deadline: stopping the queue lets running items finish. Only `cancelWork` cancels
+   it, when a shutdown deadline expires.
+3. **Register `Close` with `context.AfterFunc`**, so cancelling the context also wakes a
    dispatcher blocked in `cond.Wait()`, which no context can interrupt by itself.
-3. **Start the dispatcher**, which also allocates the bounded channel (capacity 100).
-4. **Start the workers** so they are waiting on the channel.
+4. **Start the dispatcher**, which also allocates the bounded channel (capacity 100).
+5. **Start the workers** so they are waiting on the channel.
 
 ```go
 func (q *Queue[T]) Close() {
@@ -534,7 +554,14 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		q.cancelWork()
 		return ctx.Err()
+	}
+}
+
+func (q *Queue[T]) cancelWork() {
+	if q.workCancel != nil {
+		q.workCancel()
 	}
 }
 ```
@@ -544,6 +571,9 @@ started, and then waits for the running ones to finish. The goroutine watching
 `workersWG.Wait()` decouples the blocking wait from context cancellation -- `Wait` cannot
 be interrupted, so it runs in the background and the `select` decides what to report.
 
+If `ctx` wins, `cancelWork` asks the running items to stop. It checks for `nil` because
+without `Serve` there is no worker context.
+
 ```go
 func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.mu.Lock()
@@ -552,9 +582,6 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.draining = true
 	q.cond.Broadcast()
 	q.mu.Unlock()
-
-	// the queue is closed on every path, which also releases the context
-	defer q.Close()
 
 	done := make(chan struct{})
 	go func() {
@@ -568,8 +595,12 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
 			return ErrQueueClosed
 		}
+		q.Close()
 		return nil
 	case <-ctx.Done():
+		// closed first, so that a freed worker does not start another item
+		q.Close()
+		q.cancelWork()
 		return ctx.Err()
 	}
 }
@@ -582,8 +613,8 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
   `ErrQueueDraining`, but retries are still accepted.
 - The dispatcher relies on `pendingJobs`: "buffer empty, counter zero" means the drain is
   done; "buffer empty, counter non-zero" means a retry may still be re-queued.
-- The deferred `Close()` covers every path: it releases the context after a successful
-  drain and forces the stop on timeout.
+- Every path closes the queue. On timeout, `Close()` comes **before** `cancelWork()`:
+  otherwise a worker freed by the cancellation could start another item.
 - `ErrQueueClosed` is returned if something else stopped the queue before the drain
   finished, such as cancelling the `Serve` context. It still waits for the running items.
 

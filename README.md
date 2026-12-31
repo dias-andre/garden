@@ -38,7 +38,7 @@ import (
 )
 
 func main() {
- q := garden.NewQueue(func(item string) error {
+ q := garden.NewQueue(func(ctx context.Context, item string) error {
   fmt.Println("processing:", item)
   time.Sleep(100 * time.Millisecond)
   return nil
@@ -60,13 +60,37 @@ func main() {
 }
 ```
 
+### The worker context
+
+The worker receives a context as its first argument. Pass it on to HTTP requests,
+database queries and anything else which can be cancelled.
+
+It keeps the values of the `Serve` context, but not its cancellation or deadline, so
+running items can finish when the queue stops. It is cancelled only when the deadline of
+`Shutdown` or `DrainAndShutdown` expires:
+
+| Event | Items not started | Running items |
+|---|---|---|
+| `Serve` context cancelled, or `Close()` | discarded | finish |
+| `Shutdown(ctx)` | discarded | finish while `ctx` is not done |
+| `DrainAndShutdown(ctx)` | processed while `ctx` is not done | finish while `ctx` is not done |
+| deadline of either one expires | discarded | their context is cancelled |
+
+Cancellation is cooperative: a worker which ignores the context keeps running. If the
+worker returns an error after its context is cancelled, the item counts as interrupted.
+It is not retried and `OnDeadLetter` is not called; in a `PersistentQueue` it gets no
+commit and stays pending.
+
+To limit a single item, derive a context inside the worker with `context.WithTimeout`.
+Such a timeout is an ordinary failure, so the item is retried as usual.
+
 ### Retries and dead letters
 
 `WorkerFn` may return an error for a failed item. garden can retry it with backoff
 and, once the retries are exhausted, hand it to a dead-letter handler:
 
 ```go
-q := garden.NewQueue(sendEmail, 4). // sendEmail(item Email) error
+q := garden.NewQueue(sendEmail, 4). // sendEmail(ctx context.Context, item Email) error
  WithRetries(3).
  WithBackoff(func(attempt int) time.Duration {
   return time.Duration(1<<attempt) * time.Second // 1s, 2s, 4s
@@ -167,10 +191,11 @@ load balancing -- whichever worker is free picks up the next item:
 // simplified worker
 go func() {
     for job := range q.dispatchedItems {
-        if q.useRateLimit {
-            if err := q.rateLimiter.Wait(q.internalCtx); err != nil {
-                return // context cancelled
-            }
+        if q.useRateLimit && q.internalCtx.Err() == nil {
+            _ = q.rateLimiter.Wait(q.internalCtx)
+        }
+        if q.internalCtx.Err() != nil {
+            continue // stopped: discard what was already dispatched
         }
         q.processJob(job)
     }
@@ -189,9 +214,12 @@ buffer, right where it started -- with its attempt counter incremented.
 ```go
 // simplified processJob
 func processJob(job queueJob) {
-    err := workerFn(job.item)
+    err := workerFn(q.workCtx, job.item)
     if err == nil {
         return
+    }
+    if q.workCtx.Err() != nil {
+        return // interrupted: neither retried nor dead-lettered
     }
     if q.retriesEnabled && job.attempts < maxRetries {
         job.attempts++
@@ -223,18 +251,20 @@ delay.
 When the context passed to `Serve` is cancelled, the queue calls `Close()` on itself.
 This sets a `closed` flag, broadcasts to all blocked `Pop()` calls, and cancels the
 queue's internal context (which also aborts any sleeping backoff or rate-limit wait).
-Running items finish, and the ones not yet started are discarded.
+Running items finish, since their context is not cancelled, and the ones not yet started
+are discarded.
 
 There are two ways to stop a running queue:
 
 - **`Shutdown(ctx)`** closes the queue immediately and waits for in-flight workers to
-  finish, discarding items not yet dispatched. It returns an error if the context
-  deadline expires first.
+  finish, discarding items not yet dispatched. If the context deadline expires first, it
+  cancels the context of the running items and returns the error.
 - **`DrainAndShutdown(ctx)`** enters draining mode first: new `Push()` calls are
   rejected with `ErrQueueDraining`, but every remaining item -- plus anything re-queued
   by retries -- is processed before the workers stop. A `pendingJobs` counter lets the
   dispatcher tell "empty buffer" from "empty buffer with retries still to be re-queued".
-  If the deadline expires, it forces a `Close()` and returns the error.
+  If the deadline expires, it forces a `Close()`, cancels the context of the running
+  items and returns the error.
 
 To process everything before stopping, call `DrainAndShutdown` without cancelling the
 `Serve` context first. Its own context bounds how long the drain may take:
@@ -293,7 +323,8 @@ if err := q.Push(newEmail); err != nil { // calls CommitPending, then queues
 - `CommitPending` and `CommitSuccess` are required. Without `CommitFailed`, failed items
   stay pending in your store and would be restored again.
 - Workers call the hooks concurrently, so they must be safe for that.
-- When the queue stops, running items finish. The others get no commit and stay pending.
+- When the queue stops, running items finish. The others get no commit and stay pending,
+  as do the ones interrupted by an expired deadline.
 - An item can run more than once, for instance if the process dies before
   `CommitSuccess`. Make the worker tolerate that.
 
@@ -314,8 +345,10 @@ will be queued twice.
 
 ### `NewQueue[T any](fn WorkerFn[T], count int) *Queue[T]`
 
-Creates a new queue. `fn` is the function each worker calls for every item. `count` is
-the number of worker goroutines, and `NewQueue` panics if it is not positive.
+Creates a new queue. `fn` is the function each worker calls for every item, with the
+signature `func(ctx context.Context, item T) error` (see
+[The worker context](#the-worker-context)). `count` is the number of worker goroutines,
+and `NewQueue` panics if it is not positive.
 
 ### `(*Queue).WithRetries(r int) *Queue[T]`
 
@@ -362,18 +395,19 @@ the queue.
 ### `Shutdown(ctx context.Context) error`
 
 Closes the queue immediately and blocks until all in-flight workers finish, up to the
-context deadline. Items not yet dispatched are discarded. Returns `ctx.Err()` on timeout.
+context deadline. Items not yet dispatched are discarded. On timeout, cancels the context
+of the running items and returns `ctx.Err()`.
 
 ### `DrainAndShutdown(ctx context.Context) error`
 
 Gracefully processes every remaining item before stopping the workers. New `Push()` calls
-are rejected with `ErrQueueDraining`. Returns `ctx.Err()` if the deadline expires before
-the drain completes. If the queue was closed first, it waits for the running items and
-returns `ErrQueueClosed`.
+are rejected with `ErrQueueDraining`. If the deadline expires before the drain completes,
+closes the queue, cancels the context of the running items and returns `ctx.Err()`. If
+the queue was closed first, it waits for the running items and returns `ErrQueueClosed`.
 
 ## PersistentQueue API
 
-### `NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error)`
+### `NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error)`
 
 Creates a queue which runs `fn` with `count` workers. Returns an error if `count` is not
 positive, or if `CommitPending` or `CommitSuccess` is missing.
@@ -414,13 +448,14 @@ queue.
 ### `Shutdown(ctx context.Context) error`
 
 Closes the queue: running items finish, backoffs are interrupted and nothing else
-starts. The remaining items stay pending. Returns `ctx.Err()` if `ctx` is done first.
+starts. The remaining items stay pending. If `ctx` is done first, cancels the context of
+the running items and returns `ctx.Err()`.
 
 ### `DrainAndShutdown(ctx context.Context) error`
 
-Rejects new items and waits until all accepted ones succeed or fail. Returns `ctx.Err()`
-on timeout, closing the queue, or `ErrQueueClosed` if it was closed before the drain
-finished, after the running items finish. Call it after `Serve`: without workers, nothing is processed.
+Rejects new items and waits until all accepted ones succeed or fail. On timeout, closes
+the queue, cancels the context of the running items and returns `ctx.Err()`. Returns
+`ErrQueueClosed` if it was closed before the drain finished, after the running items finish. Call it after `Serve`: without workers, nothing is processed.
 
 ## FAQ
 
@@ -468,14 +503,16 @@ You get an error wrapping `ErrQueueClosed`.
 
 ## Tests
 
-The tests in `queue_test.go` cover:
+The tests cover, for `Queue` and `PersistentQueue`:
 
 - FIFO order and exactly-once processing under load;
 - retries, backoff and the dead-letter handler;
 - the global rate limit;
 - stopping through `Close`, context cancellation and drain timeout, including during a
   backoff or a rate-limit wait;
-- drains after a rejected `Push` or a `Pop`, and without `Serve`.
+- drains after a rejected `Push` or a `Pop`, and without `Serve`;
+- when the worker context is cancelled and what happens to interrupted items;
+- the state saved through the hooks, including restarts and storage failures.
 
 Run the tests with:
 

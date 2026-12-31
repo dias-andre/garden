@@ -100,14 +100,6 @@ pointed out separately.
 
 ## Open, needs design
 
-### Context in the worker
-
-- **Applies to:** both queues
-- **Problem:** `func(T) error` cannot be told to stop.
-- **Idea:** pass a `context.Context` to the worker. When it gets cancelled has to be
-  decided, since running items currently finish on shutdown.
-- **Breaks API:** yes if the worker signature changes, no with separate constructors.
-
 ### Transaction between worker and hooks
 
 - **Applies to:** `PersistentQueue`
