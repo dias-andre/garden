@@ -140,7 +140,7 @@ Push(item)                Pop()                dispatchedItems            worker
 If you want to understand *why* each piece exists -- the choice of `sync.Cond` over a
 plain channel, the retry counting semantics, how the drain knows when it is truly
 finished -- there is a line-by-line code walkthrough in
-[docs/walkthrough.md](docs/walkthrough.md). It mirrors `queue.go` from the public API
+[docs/walkthrough.md](docs/walkthrough.md). It goes from the public API of `Queue`
 down to the concurrency primitives.
 
 ### Stage 1: the slice buffer
@@ -162,24 +162,20 @@ channel allows.
 
 ### Stage 2: the dispatcher and workers
 
-`Serve(ctx)` sets up the second stage. A single dispatcher goroutine runs a loop that
-calls `Pop()` and sends each item into a buffered channel (`dispatchedItems`, capacity
-100). This channel is where the actual concurrency happens.
+`Serve(ctx)` sets up the second stage. A single dispatcher goroutine takes items from
+the buffer and sends each one into a bounded channel. This channel is where the actual
+concurrency happens. `Queue` and `PersistentQueue` share this scheduler.
 
 ```go
 // simplified dispatcher loop
 go func() {
-    defer close(q.dispatchedItems)
+    defer close(dispatchedJobs)
     for {
-        item, ok := q.Pop()
+        job, ok := source.Next(ctx) // blocks until there is a job
         if !ok {
-            if q.pendingJobs.Load() == 0 {
-                return // nothing left, no retries in flight
-            }
-            time.Sleep(10 * time.Millisecond) // wait for re-queued retries
-            continue
+            return // closed, or drained
         }
-        q.dispatchedItems <- item // blocks if channel is full
+        dispatchedJobs <- job // blocks if the channel is full
     }
 }()
 ```
@@ -190,61 +186,56 @@ load balancing -- whichever worker is free picks up the next item:
 ```go
 // simplified worker
 go func() {
-    for job := range q.dispatchedItems {
-        if q.useRateLimit && q.internalCtx.Err() == nil {
-            _ = q.rateLimiter.Wait(q.internalCtx)
+    for job := range dispatchedJobs {
+        if useRateLimit && ctx.Err() == nil {
+            _ = limiter.Wait(ctx)
         }
-        if q.internalCtx.Err() != nil {
+        if ctx.Err() != nil {
             continue // stopped: discard what was already dispatched
         }
-        q.processJob(job)
+        processJob(job)
     }
 }()
 ```
 
-This is the standard fan-out pattern. The channel capacity (100) controls how many
-items can be "in flight" between the dispatcher and the workers at any given time.
+This is the standard fan-out pattern. The channel capacity controls how many items can
+wait between the dispatcher and the workers: 100 in `Queue`, and one per worker in
+`PersistentQueue`.
 
 ### Stage 3: retries and dead letters
 
-Once a worker receives a job, it runs it through `processJob`. If `workerFn` returns an
-error and retries are configured, the job is re-queued -- back into the same slice
+Once a worker receives a job, it runs it through `processJob`. If the worker function
+returns an error and retries are configured, the job is re-queued -- back into the same
 buffer, right where it started -- with its attempt counter incremented.
 
 ```go
 // simplified processJob
 func processJob(job queueJob) {
-    err := workerFn(q.workCtx, job.item)
+    err := workerFn(workCtx, job)
     if err == nil {
+        onSuccess(job)
         return
     }
-    if q.workCtx.Err() != nil {
+    if workCtx.Err() != nil {
         return // interrupted: neither retried nor dead-lettered
     }
-    if q.retriesEnabled && job.attempts < maxRetries {
-        job.attempts++
-        backoff := time.Duration(0)
-        if q.backoffFn != nil {
-            backoff = q.backoffFn(job.attempts)
+    if source.CanRetry(job, err) {
+        backoff(job)          // cancellation-aware
+        if ctx.Err() != nil {
+            return // stopped: discard the job
         }
-        select {
-        case <-time.After(backoff): // backoff is cancellation-aware
-        case <-q.internalCtx.Done():
-            return
-        }
-        q.retryJob(job) // re-queue for another try
+        source.EnqueueRetry(ctx, job, err)
         return
     }
-    q.onDeadLetterFn(job.item, err, job.attempts) // give up and report
+    onFailure(job, err) // calls OnDeadLetter
 }
 ```
 
 Re-queueing is what makes retries work without any extra machinery: the job goes
 through the exact same pipeline as a freshly pushed item, so it is naturally processed
-by whichever worker finishes next. The draining guard is skipped for internal
-re-pushes, so a drain that is still running keeps retrying in-flight work. The
-backoff sleep is also interrupted by shutdown, so a hard close never waits out a long
-delay.
+by whichever worker finishes next. A drain still accepts retries, so it keeps retrying
+in-flight work. The backoff sleep is also interrupted by shutdown, so a hard close
+never waits out a long delay.
 
 ### Graceful shutdown
 
@@ -261,8 +252,9 @@ There are two ways to stop a running queue:
   cancels the context of the running items and returns the error.
 - **`DrainAndShutdown(ctx)`** enters draining mode first: new `Push()` calls are
   rejected with `ErrQueueDraining`, but every remaining item -- plus anything re-queued
-  by retries -- is processed before the workers stop. A `pendingJobs` counter lets the
-  dispatcher tell "empty buffer" from "empty buffer with retries still to be re-queued".
+  by retries -- is processed before the workers stop. A counter of pending
+  items lets the dispatcher tell "empty buffer" from "empty buffer with retries still to
+  be re-queued".
   If the deadline expires, it forces a `Close()`, cancels the context of the running
   items and returns the error.
 

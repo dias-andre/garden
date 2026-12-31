@@ -9,6 +9,8 @@ may change the API.
 
 ### Changed
 
+- `Queue` now runs on the same internal scheduler as `PersistentQueue`. The API and the
+  behaviour are unchanged.
 - **Breaking:** worker functions now receive a context:
   `func(context.Context, T) error` instead of `func(T) error`. This applies to
   `NewQueue`, `NewPersistentQueue` and `WorkerFn`. To upgrade, add the parameter:
