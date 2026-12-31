@@ -8,6 +8,16 @@ API.
 "Breaks API" means that existing code would stop compiling. Changes in behaviour are
 pointed out separately.
 
+## v0.2.1 (next patch)
+
+### Recovering from a panic
+
+- **Applies to:** both queues
+- **Problem:** a panic in a worker is not recovered, so it takes down the whole process.
+- **Idea:** recover it and turn it into an error, which follows the usual path of retries
+  and then `OnDeadLetter` or `CommitFailed`.
+- **Breaks API:** no. Behaviour changes: the process no longer crashes.
+
 ## v0.3.0 (priority)
 
 ### Backoff without holding the worker
@@ -72,6 +82,31 @@ pointed out separately.
   can be done by inserting the items yourself and calling `Restore`.
 - **Breaks API:** no.
 
+### Timeout per item
+
+- **Applies to:** both queues
+- **Problem:** nothing limits how long one item runs, and the docs do not show how to do
+  it.
+- **Idea:** document the use of `context.WithTimeout` inside the worker, which already
+  works.
+- **Breaks API:** no.
+
+### Delayed jobs
+
+- **Applies to:** both queues
+- **Problem:** an item cannot be scheduled to run at a later time.
+- **Idea:** a push method which takes a delay, built on the retry scheduling planned for
+  v0.3.0.
+- **Breaks API:** no.
+
+### Deduplication
+
+- **Applies to:** both queues
+- **Problem:** the same item can be queued twice, for example by calling `Restore` again.
+- **Idea:** an opt-in function which returns the key of an item, refusing a key which is
+  already queued or running.
+- **Breaks API:** no.
+
 ## Open, needs design
 
 ### Transaction between worker and hooks
@@ -82,10 +117,20 @@ pointed out separately.
 - **Idea:** a value or context for each attempt, passed from the worker to the hooks.
 - **Breaks API:** probably, depending on the design.
 
+### Results per item
+
+- **Applies to:** both queues
+- **Problem:** a worker returns only an error, so a result has to be sent out by the
+  worker itself.
+- **Idea:** none yet. It has to fit a queue whose `Push` does not wait for the item.
+- **Breaks API:** probably, depending on the design.
+
 ## Out of scope
 
 garden stays small and free of dependencies, so these are not planned:
 
 - coordination between instances;
 - built-in storage;
-- acting as a message broker.
+- acting as a message broker;
+- a web dashboard;
+- resizing the pool at runtime, or subpools.
