@@ -339,6 +339,35 @@ if err := q.Push(newEmail); err != nil { // calls CommitPending, then queues
 - An item can run more than once, for instance if the process dies before
   `CommitSuccess`. Make the worker tolerate that.
 
+### Shutting down on Ctrl+C
+
+Do not pass the signal context to `Serve` if the queued items should still be processed:
+cancelling it closes the queue and discards them. Serve with another context, wait for
+the signal and then drain:
+
+```go
+interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+defer stop()
+
+q.Serve(context.Background())
+if err := q.Restore(pending...); err != nil {
+	return err
+}
+
+<-interrupted.Done()
+stop() // a second Ctrl+C kills the process
+
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := q.DrainAndShutdown(ctx); err != nil {
+	log.Println("drain:", err)
+}
+```
+
+Use `DrainAndShutdown` to finish what is queued, and `Shutdown` to finish only what is
+running. With a `PersistentQueue` the items left behind stay pending in your store, so
+`Shutdown` is often enough.
+
 ### Why there is no read hook
 
 The hooks only write. To read pending items, query your store and call `Restore`, which

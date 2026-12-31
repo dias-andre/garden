@@ -1,6 +1,7 @@
 # garden: code walkthrough
 
-A tour of how `Queue` works, from the public API down to the concurrency primitives.
+A tour of how `Queue` works, from the public API down to the concurrency primitives, and
+of what `PersistentQueue` adds to it.
 Read it after the [README](../README.md) if you want to understand *why* each piece
 exists.
 
@@ -518,3 +519,90 @@ func (e engine[T]) wait() <-chan struct{} {
 accepted ones and their retries are still processed. On timeout the source is closed
 **before** `CancelWork`, or a worker freed by the cancellation could start another item.
 `ErrQueueClosed` means something else stopped the queue before the drain finished.
+
+## PersistentQueue
+
+`PersistentQueue` uses the same source, engine and scheduler as `Queue`. What it adds is
+the calls to your hooks, so that the state of each item survives the process.
+
+```go
+func NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
+	if count <= 0 {
+		return nil, errors.New("count must be positive")
+	}
+	if h.CommitSuccess == nil {
+		return nil, errors.New("CommitSuccess is required")
+	}
+
+	sq := &PersistentQueue[T]{engine: newEngine(fn, count), hooks: h}
+
+	sq.engine.scheduler.OnSuccessHook = func(ctx context.Context, qj queueJob[T]) {
+		ctx = context.WithoutCancel(ctx)
+		if err := sq.hooks.CommitSuccess(ctx, qj.item); err != nil {
+			sq.hookError(ctx, qj.item, fmt.Errorf("commit success: %w", err))
+		}
+	}
+
+	if sq.hooks.CommitFailed != nil {
+		sq.engine.scheduler.OnFailureHook = func(ctx context.Context, qj queueJob[T], err error) {
+			ctx = context.WithoutCancel(ctx)
+			if hookErr := sq.hooks.CommitFailed(ctx, qj.item, err, qj.attempts); hookErr != nil {
+				sq.hookError(ctx, qj.item, fmt.Errorf("commit failed: %w", hookErr))
+			}
+		}
+	}
+
+	return sq, nil
+}
+```
+
+The result of an item is reported through two points of the scheduler: `OnSuccessHook`
+calls `CommitSuccess`, and `OnFailureHook` calls `CommitFailed`. Both hooks get a context
+which is not cancelled with the queue, so the last results can still be saved. An item
+which is discarded or interrupted reaches neither, and stays pending.
+
+```go
+func (sq *PersistentQueue[T]) Push(item T) error {
+	if sq.hooks.CommitPending == nil {
+		return errors.New("Push requires the CommitPending hook")
+	}
+	source := sq.engine.source
+	if err := source.reserve(); err != nil {
+		return err
+	}
+	job := queueJob[T]{item: item}
+	if err := sq.hooks.CommitPending(source.hookContext(), item); err != nil {
+		source.Done(job)
+		return err
+	}
+	// The queue may have been closed meanwhile. The item is already committed,
+	// so it stays pending in the store.
+	if err := source.pushJob(job); err != nil {
+		source.Done(job)
+	}
+	return nil
+}
+```
+
+`Push` records the item before queuing it, in three steps:
+
+1. `reserve` counts the item as pending, so that a drain waits for it while the hook is
+   still running.
+2. `CommitPending` saves it. If that fails, the reservation is released and the item
+   never runs.
+3. `pushJob` queues it. It is accepted during a drain, as the item is already counted.
+
+```go
+func (sq *PersistentQueue[T]) Restore(items ...T) error {
+	jobs := make([]queueJob[T], len(items))
+	for i, item := range items {
+		jobs[i] = queueJob[T]{item: item}
+	}
+	return sq.engine.source.add(jobs...)
+}
+```
+
+`Restore` queues items which the store already has as pending, so it calls no hook. It is
+how a new run picks up what a previous one left behind. The queue never reads the store
+itself, and does not detect duplicates.
+

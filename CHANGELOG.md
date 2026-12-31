@@ -12,6 +12,7 @@ may change the API.
 - `Permanent` marks an error which must not be retried.
 - `CommitPending` is now optional. Without it `Push` returns an error, and the queue is
   fed by `Restore`.
+- Documentation of `PersistentQueue` in the walkthrough, and how to shut down on Ctrl+C.
 
 ### Changed
 
