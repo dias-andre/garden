@@ -1,5 +1,8 @@
-// Package garden provides a small, generic worker pool for processing items
-// with built-in support for retries and graceful shutdown.
+// Package garden runs background jobs inside your own process, with retries,
+// backoff, dead letters, rate limiting and graceful shutdown.
+//
+// Queue keeps the items in memory. PersistentQueue also records the state of each
+// item through hooks, in the storage of your choice.
 //
 // It's designed for small to medium workloads where you need concurrent
 // processing without the overhead of a full message broker.
@@ -35,7 +38,7 @@ type (
 // dispatchBuffer is how many items of a Queue may wait for a free worker.
 const dispatchBuffer = 100
 
-// Queue is a generic worker pool that processes items concurrently.
+// Queue is a generic in-memory queue which processes items in the background.
 // It supports automatic retries with backoff and graceful shutdown.
 // Items wait in an unbounded buffer, so producers never block, and a bounded
 // channel hands them over to the workers.
@@ -43,7 +46,7 @@ type Queue[T any] struct {
 	engine engine[T]
 }
 
-// NewQueue creates a new worker pool with the given worker function and worker count.
+// NewQueue creates a queue with the given worker function and worker count.
 //
 // The workerFn is called for each item in the queue. If it returns an error,
 // the item will be retried (if retries are configured) or sent to the dead letter handler.
@@ -133,7 +136,7 @@ func (q *Queue[T]) Close() {
 	q.engine.source.close()
 }
 
-// Serve starts the worker pool and begins processing items from the queue.
+// Serve starts the workers and begins processing items from the queue.
 //
 // It starts the configured number of workers in separate goroutines and creates
 // a dispatcher that pulls items from the queue and sends them to workers.

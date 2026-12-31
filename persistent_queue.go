@@ -21,8 +21,8 @@ type PersistentHooks[T any] struct {
 	OnHookError func(ctx context.Context, item T, err error)
 }
 
-// PersistentQueue is a worker pool which records the state of each item through
-// PersistentHooks. The queue stores nothing by itself and never reads from the
+// PersistentQueue is a background queue which records the state of each item
+// through PersistentHooks. The queue stores nothing by itself and never reads from the
 // store: load pending items in your own code and hand them to Restore.
 type PersistentQueue[T any] struct {
 	engine engine[T]
