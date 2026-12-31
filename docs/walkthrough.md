@@ -303,6 +303,8 @@ func (s *Scheduler[T]) processJob(job T) {
 - **Success**: the success hook runs, if there is one, and the job is done.
 - **Interrupted** (an error returned after `workCtx` was cancelled): neither retried nor
   reported as failed.
+- **Permanent failure** (an error wrapped with `Permanent`): `CanRetry` refuses it, so
+  it goes straight to the failure hook.
 - **Failure with retries left**: the worker waits for the backoff and re-queues the job
   through the same buffer. If the queue stops meanwhile, the job is discarded.
 - **Failure without retries left**: the failure hook runs, which is `OnDeadLetter` in
@@ -312,8 +314,9 @@ With `WithRetries(3)` a job runs at most 4 times. `attempts` counts retries, so
 `OnDeadLetter` receives `3` after those 4 runs.
 
 ```go
-func (s *localSource[T]) CanRetry(job queueJob[T], _ error) bool {
-	return job.attempts < s.maxRetries
+func (s *localSource[T]) CanRetry(job queueJob[T], err error) bool {
+	var permanent *permanentError
+	return !errors.As(err, &permanent) && job.attempts < s.maxRetries
 }
 
 func (s *localSource[T]) EnqueueRetry(_ context.Context, job queueJob[T], err error) error {

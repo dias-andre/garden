@@ -105,6 +105,18 @@ q := garden.NewQueue(sendEmail, 4). // sendEmail(ctx context.Context, item Email
  })
 ```
 
+Some errors cannot be fixed by trying again, such as an SMTP 5xx reply. Return them
+wrapped with `garden.Permanent` to fail at once:
+
+```go
+if isRejected(err) {
+ return garden.Permanent(err)
+}
+```
+
+`OnDeadLetter` and `CommitFailed` receive the error, and `errors.Is` and `errors.As`
+still see the original one.
+
 ### Rate limiting
 
 To cap how fast work is processed, register a rate limit with `WithRateLimit`. This is
@@ -370,6 +382,11 @@ Limits processing to `items` jobs per `interval` across the whole pool. Starts a
 over the interval (`10` per second means one every 100ms). Implemented with
 a token-bucket limiter; workers wait on the bucket before each job. Cancellation-aware.
 Panics if `items` or `interval` is not positive.
+
+### `Permanent(err error) error`
+
+Marks an error returned by a worker so that the item is not retried, in either queue.
+`Permanent(nil)` returns `nil`.
 
 ### `Push(item T) error`
 

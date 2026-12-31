@@ -2,6 +2,7 @@ package garden
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -201,8 +202,9 @@ func (s *localSource[T]) take() (queueJob[T], bool) {
 	return s.fifo.Pop()
 }
 
-func (s *localSource[T]) CanRetry(job queueJob[T], _ error) bool {
-	return job.attempts < s.maxRetries
+func (s *localSource[T]) CanRetry(job queueJob[T], err error) bool {
+	var permanent *permanentError
+	return !errors.As(err, &permanent) && job.attempts < s.maxRetries
 }
 
 func (s *localSource[T]) EnqueueRetry(_ context.Context, job queueJob[T], err error) error {

@@ -10,15 +10,6 @@ pointed out separately.
 
 ## v0.2.0 (priority)
 
-### Permanent errors
-
-- **Applies to:** both queues
-- **Problem:** every error is retried, including ones which can never succeed, such as an
-  SMTP 5xx reply.
-- **Idea:** the worker returns `garden.Permanent(err)` to fail at once. `errors.Is` and
-  `errors.As` still see the original error.
-- **Breaks API:** no.
-
 ### Backoff without holding the worker
 
 - **Applies to:** both queues

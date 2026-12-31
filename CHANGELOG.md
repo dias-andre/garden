@@ -7,6 +7,10 @@ may change the API.
 
 ## [Unreleased]
 
+### Added
+
+- `Permanent` marks an error which must not be retried.
+
 ### Changed
 
 - `Queue` now runs on the same internal scheduler as `PersistentQueue`. The API and the

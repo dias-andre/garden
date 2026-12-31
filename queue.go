@@ -24,6 +24,7 @@ var (
 type (
 	// WorkerFn is the function type that processes items from queue.
 	// It should return an error if processing fails (which may trigger retries).
+	// Wrap the error with Permanent to fail without retrying.
 	//
 	// ctx keeps the values of the Serve context, but not its cancellation: it is
 	// cancelled only when the deadline of Shutdown or DrainAndShutdown expires.
