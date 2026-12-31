@@ -2,6 +2,7 @@
 package scheds
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"time"
@@ -24,8 +25,11 @@ type SchedulerSourceWithRetry[T any] interface {
 
 type Scheduler[T any] struct {
 	WorkerCount int
-	Source      SchedulerSource[T]
-	WorkerFn    func(context.Context, T) error
+	// Buffer is how many jobs may wait between the source and the workers. Zero
+	// means one per worker.
+	Buffer   int
+	Source   SchedulerSource[T]
+	WorkerFn func(context.Context, T) error
 
 	UseRateLimit bool
 	Limiter      *lib.RateLimiter
@@ -107,7 +111,7 @@ func (s *Scheduler[T]) WaitRoutines() {
 func (s *Scheduler[T]) Start(ctx context.Context) {
 	s.workCtx, s.workCancel = context.WithCancel(context.WithoutCancel(ctx))
 	s.ctx = ctx
-	s.dispatchedJobs = make(chan T, s.WorkerCount)
+	s.dispatchedJobs = make(chan T, cmp.Or(s.Buffer, s.WorkerCount))
 	s.wg.Go(func() {
 		defer close(s.dispatchedJobs)
 		for {

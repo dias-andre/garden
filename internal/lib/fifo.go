@@ -1,9 +1,7 @@
 package lib
 
-import "sync"
-
+// Fifo is a queue backed by a slice. It is not safe for concurrent use.
 type Fifo[T any] struct {
-	mu           sync.Mutex
 	items        []T
 	minShrinkCap int
 }
@@ -20,14 +18,10 @@ func (f *Fifo[T]) WithMinShrinkCap(s int) *Fifo[T] {
 }
 
 func (f *Fifo[T]) Push(item T) {
-	f.mu.Lock()
 	f.items = append(f.items, item)
-	f.mu.Unlock()
 }
 
 func (f *Fifo[T]) Pop() (T, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	var zero T
 	if len(f.items) == 0 {
 		return zero, false
@@ -45,7 +39,5 @@ func (f *Fifo[T]) Pop() (T, bool) {
 }
 
 func (f *Fifo[T]) Size() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	return len(f.items)
 }
