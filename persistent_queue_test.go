@@ -399,3 +399,29 @@ func TestPersistentQueue_Restore(t *testing.T) {
 		t.Errorf("restore err=%v, want ErrQueueClosed", err)
 	}
 }
+
+// Without CommitPending the queue is fed only by Restore.
+func TestPersistentQueue_WithoutCommitPending(t *testing.T) {
+	var processed atomic.Int64
+	sq, err := garden.NewPersistentQueue(func(context.Context, int) error {
+		processed.Add(1)
+		return nil
+	}, 1, garden.PersistentHooks[int]{CommitSuccess: mockCommitSuccess})
+	if err != nil {
+		t.Fatalf("failed to create PersistentQueue, err: %v", err)
+	}
+	sq.Serve(t.Context())
+
+	if err := sq.Push(1); err == nil {
+		t.Error("expected Push to fail without CommitPending")
+	}
+	if err := sq.Restore(2); err != nil {
+		t.Fatalf("restore err: %v", err)
+	}
+	if err := sq.DrainAndShutdown(t.Context()); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+	if processed.Load() != 1 {
+		t.Errorf("processed=%d, want only the restored item", processed.Load())
+	}
+}

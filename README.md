@@ -2,14 +2,19 @@
 
 ![Go](https://img.shields.io/badge/go-%2300ADD8.svg?style=for-the-badge&logo=go&logoColor=white)
 
-A small, generic worker pool for Go. The name is a reminder that this is meant for
-gardens, not factories -- small, personal environments where you need a handful of
-goroutines processing items without the overhead of a full message broker or job queue.
+Background job processing for Go, with retries, backoff, dead letters, rate limiting
+and graceful shutdown. It runs inside your own process and has zero dependencies.
 
-If you are building a distributed system that processes millions of jobs per second,
-this is not the tool. If you need a clean way to fan out work across a few workers in
-a script, a CLI, a small service, or a side project, garden gets the job done with zero
-dependencies.
+The name is a reminder that this is meant for gardens, not factories: a script, a CLI, a
+small service or a side project, where running a message broker would be too much. If you
+are building a distributed system which processes millions of jobs per second, this is
+not the tool.
+
+There are two queues:
+
+- `Queue` keeps the items in memory.
+- `PersistentQueue` also records the state of each item through hooks you write, in the
+  storage of your choice.
 
 [garden-send](https://github.com/dias-andre/garden-send) is a proof of concept built on
 garden: it sends an e-mail campaign and uses `PersistentQueue` to keep the delivery state
@@ -100,6 +105,18 @@ q := garden.NewQueue(sendEmail, 4). // sendEmail(ctx context.Context, item Email
  })
 ```
 
+Some errors cannot be fixed by trying again, such as an SMTP 5xx reply. Return them
+wrapped with `garden.Permanent` to fail at once:
+
+```go
+if isRejected(err) {
+ return garden.Permanent(err)
+}
+```
+
+`OnDeadLetter` and `CommitFailed` receive the error, and `errors.Is` and `errors.As`
+still see the original one.
+
 ### Rate limiting
 
 To cap how fast work is processed, register a rate limit with `WithRateLimit`. This is
@@ -140,7 +157,7 @@ Push(item)                Pop()                dispatchedItems            worker
 If you want to understand *why* each piece exists -- the choice of `sync.Cond` over a
 plain channel, the retry counting semantics, how the drain knows when it is truly
 finished -- there is a line-by-line code walkthrough in
-[docs/walkthrough.md](docs/walkthrough.md). It mirrors `queue.go` from the public API
+[docs/walkthrough.md](docs/walkthrough.md). It goes from the public API of `Queue`
 down to the concurrency primitives.
 
 ### Stage 1: the slice buffer
@@ -162,24 +179,20 @@ channel allows.
 
 ### Stage 2: the dispatcher and workers
 
-`Serve(ctx)` sets up the second stage. A single dispatcher goroutine runs a loop that
-calls `Pop()` and sends each item into a buffered channel (`dispatchedItems`, capacity
-100). This channel is where the actual concurrency happens.
+`Serve(ctx)` sets up the second stage. A single dispatcher goroutine takes items from
+the buffer and sends each one into a bounded channel. This channel is where the actual
+concurrency happens. `Queue` and `PersistentQueue` share this scheduler.
 
 ```go
 // simplified dispatcher loop
 go func() {
-    defer close(q.dispatchedItems)
+    defer close(dispatchedJobs)
     for {
-        item, ok := q.Pop()
+        job, ok := source.Next(ctx) // blocks until there is a job
         if !ok {
-            if q.pendingJobs.Load() == 0 {
-                return // nothing left, no retries in flight
-            }
-            time.Sleep(10 * time.Millisecond) // wait for re-queued retries
-            continue
+            return // closed, or drained
         }
-        q.dispatchedItems <- item // blocks if channel is full
+        dispatchedJobs <- job // blocks if the channel is full
     }
 }()
 ```
@@ -190,61 +203,56 @@ load balancing -- whichever worker is free picks up the next item:
 ```go
 // simplified worker
 go func() {
-    for job := range q.dispatchedItems {
-        if q.useRateLimit && q.internalCtx.Err() == nil {
-            _ = q.rateLimiter.Wait(q.internalCtx)
+    for job := range dispatchedJobs {
+        if useRateLimit && ctx.Err() == nil {
+            _ = limiter.Wait(ctx)
         }
-        if q.internalCtx.Err() != nil {
+        if ctx.Err() != nil {
             continue // stopped: discard what was already dispatched
         }
-        q.processJob(job)
+        processJob(job)
     }
 }()
 ```
 
-This is the standard fan-out pattern. The channel capacity (100) controls how many
-items can be "in flight" between the dispatcher and the workers at any given time.
+This is the standard fan-out pattern. The channel capacity controls how many items can
+wait between the dispatcher and the workers: 100 in `Queue`, and one per worker in
+`PersistentQueue`.
 
 ### Stage 3: retries and dead letters
 
-Once a worker receives a job, it runs it through `processJob`. If `workerFn` returns an
-error and retries are configured, the job is re-queued -- back into the same slice
+Once a worker receives a job, it runs it through `processJob`. If the worker function
+returns an error and retries are configured, the job is re-queued -- back into the same
 buffer, right where it started -- with its attempt counter incremented.
 
 ```go
 // simplified processJob
 func processJob(job queueJob) {
-    err := workerFn(q.workCtx, job.item)
+    err := workerFn(workCtx, job)
     if err == nil {
+        onSuccess(job)
         return
     }
-    if q.workCtx.Err() != nil {
+    if workCtx.Err() != nil {
         return // interrupted: neither retried nor dead-lettered
     }
-    if q.retriesEnabled && job.attempts < maxRetries {
-        job.attempts++
-        backoff := time.Duration(0)
-        if q.backoffFn != nil {
-            backoff = q.backoffFn(job.attempts)
+    if source.CanRetry(job, err) {
+        backoff(job)          // cancellation-aware
+        if ctx.Err() != nil {
+            return // stopped: discard the job
         }
-        select {
-        case <-time.After(backoff): // backoff is cancellation-aware
-        case <-q.internalCtx.Done():
-            return
-        }
-        q.retryJob(job) // re-queue for another try
+        source.EnqueueRetry(ctx, job, err)
         return
     }
-    q.onDeadLetterFn(job.item, err, job.attempts) // give up and report
+    onFailure(job, err) // calls OnDeadLetter
 }
 ```
 
 Re-queueing is what makes retries work without any extra machinery: the job goes
 through the exact same pipeline as a freshly pushed item, so it is naturally processed
-by whichever worker finishes next. The draining guard is skipped for internal
-re-pushes, so a drain that is still running keeps retrying in-flight work. The
-backoff sleep is also interrupted by shutdown, so a hard close never waits out a long
-delay.
+by whichever worker finishes next. A drain still accepts retries, so it keeps retrying
+in-flight work. The backoff sleep is also interrupted by shutdown, so a hard close
+never waits out a long delay.
 
 ### Graceful shutdown
 
@@ -261,8 +269,9 @@ There are two ways to stop a running queue:
   cancels the context of the running items and returns the error.
 - **`DrainAndShutdown(ctx)`** enters draining mode first: new `Push()` calls are
   rejected with `ErrQueueDraining`, but every remaining item -- plus anything re-queued
-  by retries -- is processed before the workers stop. A `pendingJobs` counter lets the
-  dispatcher tell "empty buffer" from "empty buffer with retries still to be re-queued".
+  by retries -- is processed before the workers stop. A counter of pending
+  items lets the dispatcher tell "empty buffer" from "empty buffer with retries still to
+  be re-queued".
   If the deadline expires, it forces a `Close()`, cancels the context of the running
   items and returns the error.
 
@@ -320,13 +329,44 @@ if err := q.Push(newEmail); err != nil { // calls CommitPending, then queues
 
 `WithRetries`, `WithBackoff` and `WithRateLimit` work as in `Queue`.
 
-- `CommitPending` and `CommitSuccess` are required. Without `CommitFailed`, failed items
-  stay pending in your store and would be restored again.
+- `CommitSuccess` is required. Without `CommitFailed`, failed items stay pending in your
+  store and would be restored again.
+- `CommitPending` can be left out if the queue is fed only by `Restore`. `Push` returns
+  an error without it.
 - Workers call the hooks concurrently, so they must be safe for that.
 - When the queue stops, running items finish. The others get no commit and stay pending,
   as do the ones interrupted by an expired deadline.
 - An item can run more than once, for instance if the process dies before
   `CommitSuccess`. Make the worker tolerate that.
+
+### Shutting down on Ctrl+C
+
+Do not pass the signal context to `Serve` if the queued items should still be processed:
+cancelling it closes the queue and discards them. Serve with another context, wait for
+the signal and then drain:
+
+```go
+interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+defer stop()
+
+q.Serve(context.Background())
+if err := q.Restore(pending...); err != nil {
+	return err
+}
+
+<-interrupted.Done()
+stop() // a second Ctrl+C kills the process
+
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := q.DrainAndShutdown(ctx); err != nil {
+	log.Println("drain:", err)
+}
+```
+
+Use `DrainAndShutdown` to finish what is queued, and `Shutdown` to finish only what is
+running. With a `PersistentQueue` the items left behind stay pending in your store, so
+`Shutdown` is often enough.
 
 ### Why there is no read hook
 
@@ -374,6 +414,11 @@ over the interval (`10` per second means one every 100ms). Implemented with
 a token-bucket limiter; workers wait on the bucket before each job. Cancellation-aware.
 Panics if `items` or `interval` is not positive.
 
+### `Permanent(err error) error`
+
+Marks an error returned by a worker so that the item is not retried, in either queue.
+`Permanent(nil)` returns `nil`.
+
 ### `Push(item T) error`
 
 Adds an item to the queue. Returns an error wrapping `ErrQueueClosed` if the queue has
@@ -410,13 +455,13 @@ the queue was closed first, it waits for the running items and returns `ErrQueue
 ### `NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error)`
 
 Creates a queue which runs `fn` with `count` workers. Returns an error if `count` is not
-positive, or if `CommitPending` or `CommitSuccess` is missing.
+positive, or if `CommitSuccess` is missing.
 
 ### `PersistentHooks[T]`
 
 | Hook | Required | Called |
 |---|---|---|
-| `CommitPending(ctx, item) error` | yes | by `Push`, before the item is queued |
+| `CommitPending(ctx, item) error` | only for `Push` | by `Push`, before the item is queued |
 | `CommitSuccess(ctx, item) error` | yes | after the worker succeeds |
 | `CommitFailed(ctx, item, err, retries) error` | no | after the last attempt fails |
 | `OnHookError(ctx, item, err)` | no | when `CommitSuccess` or `CommitFailed` returns an error |

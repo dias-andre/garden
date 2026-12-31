@@ -1,5 +1,8 @@
-// Package garden provides a small, generic worker pool for processing items
-// with built-in support for retries and graceful shutdown.
+// Package garden runs background jobs inside your own process, with retries,
+// backoff, dead letters, rate limiting and graceful shutdown.
+//
+// Queue keeps the items in memory. PersistentQueue also records the state of each
+// item through hooks, in the storage of your choice.
 //
 // It's designed for small to medium workloads where you need concurrent
 // processing without the overhead of a full message broker.
@@ -8,11 +11,7 @@ package garden
 import (
 	"context"
 	"errors"
-	"sync"
-	"sync/atomic"
 	"time"
-
-	"github.com/dias-andre/garden/internal/lib"
 )
 
 var (
@@ -25,6 +24,7 @@ var (
 type (
 	// WorkerFn is the function type that processes items from queue.
 	// It should return an error if processing fails (which may trigger retries).
+	// Wrap the error with Permanent to fail without retrying.
 	//
 	// ctx keeps the values of the Serve context, but not its cancellation: it is
 	// cancelled only when the deadline of Shutdown or DrainAndShutdown expires.
@@ -36,201 +36,18 @@ type (
 	BackoffFn           func(int) time.Duration
 )
 
-type queueJob[T any] struct {
-	item      T
-	attempts  int
-	lastErr   error
-	lastRetry time.Time
-}
+// dispatchBuffer is how many items of a Queue may wait for a free worker.
+const dispatchBuffer = 100
 
-// Queue is a generic worker pool that processes items concurrently.
-// It supports automatic retries with exponential backoff and graceful shutdown.
-// It uses an internal slice (protected by mutex) as an unbounded input buffer
-// and a fixed-size channel to distribute work to workers. This hybrid approach
-// allows producers to push items without blocking while preventing workers
-// from being overwhelmed.
+// Queue is a generic in-memory queue which processes items in the background.
+// It supports automatic retries with backoff and graceful shutdown.
+// Items wait in an unbounded buffer, so producers never block, and a bounded
+// channel hands them over to the workers.
 type Queue[T any] struct {
-	mu              sync.Mutex
-	cond            *sync.Cond
-	workersWG       sync.WaitGroup
-	dispatchedItems chan queueJob[T]
-
-	closed   bool
-	draining bool
-
-	internalCtx       context.Context
-	internalCtxCancel context.CancelFunc
-	workCtx           context.Context
-	workCancel        context.CancelFunc
-
-	jobs        []queueJob[T]
-	pendingJobs atomic.Int64
-	workerFn    func(context.Context, T) error
-	workerCount int
-
-	retriesEnabled bool
-	maxRetries     int
-	backoffFn      func(int) time.Duration
-	onDeadLetterFn func(item T, err error, attempts int)
-
-	// rate limit
-	useRateLimit bool
-	rateLimiter  *lib.RateLimiter
+	engine engine[T]
 }
 
-// stopped must be called with mu held.
-func (q *Queue[T]) stopped() bool {
-	return q.closed || (q.internalCtx != nil && q.internalCtx.Err() != nil)
-}
-
-func (q *Queue[T]) isStopped() bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.stopped()
-}
-
-func (q *Queue[T]) pushJobInternal(j queueJob[T]) error {
-	q.mu.Lock()
-	if q.stopped() {
-		q.mu.Unlock()
-		return ErrQueueClosed
-	}
-
-	if q.draining && j.attempts == 0 {
-		q.mu.Unlock()
-		return ErrQueueDraining
-	}
-
-	// only accepted items are pending, and retries are already counted
-	if j.attempts == 0 {
-		q.pendingJobs.Add(1)
-	}
-	q.jobs = append(q.jobs, j)
-	q.mu.Unlock()
-	q.cond.Signal()
-	return nil
-}
-
-func (q *Queue[T]) retryJob(j queueJob[T]) error {
-	return q.pushJobInternal(j)
-}
-
-func (q *Queue[T]) popJob() (queueJob[T], bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for len(q.jobs) == 0 && !q.stopped() && !q.draining {
-		q.cond.Wait()
-	}
-	var zero queueJob[T]
-	if q.stopped() || len(q.jobs) == 0 {
-		return zero, false
-	}
-	job := q.jobs[0]
-	q.jobs[0] = zero
-	q.jobs = q.jobs[1:]
-	if cap(q.jobs) > 64 && len(q.jobs) <= cap(q.jobs)/4 {
-		newJobs := make([]queueJob[T], len(q.jobs), len(q.jobs)*2)
-		copy(newJobs, q.jobs)
-		q.jobs = newJobs
-	}
-	return job, true
-}
-
-func (q *Queue[T]) processJob(job queueJob[T]) {
-	err := q.workerFn(q.workCtx, job.item)
-
-	// interrupted by the queue: the item neither succeeded nor failed
-	if err != nil && q.workCtx.Err() != nil {
-		return
-	}
-
-	if err != nil {
-		if job.attempts < q.maxRetries && q.retriesEnabled {
-			backoff := time.Duration(0)
-			job.attempts++
-			job.lastErr = err
-			job.lastRetry = time.Now()
-
-			if q.backoffFn != nil {
-				backoff = q.backoffFn(job.attempts)
-			}
-			if backoff > 0 {
-				select {
-				case <-time.After(backoff):
-				case <-q.internalCtx.Done():
-					return
-				}
-			}
-
-			// once stopped, the job is discarded like the ones still queued
-			if q.internalCtx.Err() != nil {
-				return
-			}
-			if err := q.retryJob(job); err != nil && q.internalCtx.Err() == nil {
-				if q.onDeadLetterFn != nil {
-					q.onDeadLetterFn(job.item, err, job.attempts)
-				}
-				q.pendingJobs.Add(-1)
-			}
-			return
-		}
-		if q.onDeadLetterFn != nil {
-			q.onDeadLetterFn(job.item, err, job.attempts)
-		}
-		q.pendingJobs.Add(-1)
-		return
-	}
-	q.pendingJobs.Add(-1)
-}
-
-func (q *Queue[T]) startWorkers() {
-	for i := 0; i < q.workerCount; i++ {
-		q.workersWG.Add(1)
-		go func(id int, items <-chan queueJob[T]) {
-			defer q.workersWG.Done()
-			for job := range items {
-				if q.useRateLimit && q.internalCtx.Err() == nil {
-					// an error means the queue stopped, which is checked below
-					_ = q.rateLimiter.Wait(q.internalCtx)
-				}
-				if q.internalCtx.Err() != nil {
-					continue
-				}
-				q.processJob(job)
-			}
-		}(i, q.dispatchedItems)
-	}
-}
-
-func (q *Queue[T]) startDispatcher(ctx context.Context) {
-	q.dispatchedItems = make(chan queueJob[T], 100)
-	q.workersWG.Go(func() {
-		defer close(q.dispatchedItems)
-		for {
-			item, ok := q.popJob()
-			if !ok {
-				if q.isStopped() || q.pendingJobs.Load() == 0 {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
-			select {
-			case q.dispatchedItems <- item:
-			case <-ctx.Done():
-				return
-			}
-		}
-	})
-}
-
-func (q *Queue[T]) cancelWork() {
-	if q.workCancel != nil {
-		q.workCancel()
-	}
-}
-
-// NewQueue creates a new worker pool with the given worker function and worker count.
+// NewQueue creates a queue with the given worker function and worker count.
 //
 // The workerFn is called for each item in the queue. If it returns an error,
 // the item will be retried (if retries are configured) or sent to the dead letter handler.
@@ -245,10 +62,8 @@ func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
 	if count <= 0 {
 		panic("garden: worker count must be positive")
 	}
-	q := &Queue[T]{}
-	q.cond = sync.NewCond(&q.mu)
-	q.workerFn = fn
-	q.workerCount = count
+	q := &Queue[T]{engine: newEngine(fn, count)}
+	q.engine.scheduler.Buffer = dispatchBuffer
 	return q
 }
 
@@ -262,21 +77,25 @@ func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
 //	.WithRetries(3)
 //	.WithBackoff(exponentialBackoff)
 func (q *Queue[T]) WithRetries(r int) *Queue[T] {
-	q.maxRetries = r
-	q.retriesEnabled = true
+	q.engine.source.maxRetries = r
 	return q
 }
 
 // WithBackoff configures the backoff function which calculates the delay between retries.
 func (q *Queue[T]) WithBackoff(b func(int) time.Duration) *Queue[T] {
-	q.backoffFn = b
+	q.engine.setBackoff(b)
 	return q
 }
 
 // OnDeadLetter sets the handler for items which failed for good. It receives the
 // last error and the number of retries made: 0 if the item ran only once.
 func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[T] {
-	q.onDeadLetterFn = dt
+	q.engine.scheduler.OnFailureHook = nil
+	if dt != nil {
+		q.engine.scheduler.OnFailureHook = func(_ context.Context, job queueJob[T], err error) {
+			dt(job.item, err, job.attempts)
+		}
+	}
 	return q
 }
 
@@ -284,8 +103,7 @@ func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[
 // spread over the interval instead of coming in a burst. It panics if items or
 // interval is not positive.
 func (q *Queue[T]) WithRateLimit(items int, interval time.Duration) *Queue[T] {
-	q.rateLimiter = lib.NewRateLimiter(items, interval)
-	q.useRateLimit = true
+	q.engine.scheduler.WithRateLimit(items, interval)
 	return q
 }
 
@@ -294,11 +112,7 @@ func (q *Queue[T]) WithRateLimit(items int, interval time.Duration) *Queue[T] {
 // Returns ErrQueueClosed if the queue has been closed, or ErrQueueDraining
 // if the queue is in draining mode.
 func (q *Queue[T]) Push(item T) error {
-	newJob := queueJob[T]{
-		item:     item,
-		attempts: 0, // new job
-	}
-	return q.pushJobInternal(newJob)
+	return q.engine.source.add(queueJob[T]{item: item})
 }
 
 // Pop removes and returns the next item from the queue.
@@ -310,12 +124,8 @@ func (q *Queue[T]) Push(item T) error {
 // It returns (zero, false) if the queue is closed, even with items still buffered,
 // or in draining mode with no items left.
 func (q *Queue[T]) Pop() (T, bool) {
-	job, status := q.popJob()
-	if status {
-		// the caller takes the item over, so a drain must not wait for it
-		q.pendingJobs.Add(-1)
-	}
-	return job.item, status
+	job, ok := q.engine.source.take()
+	return job.item, ok
 }
 
 // Close closes the queue immediately and stops all workers.
@@ -324,17 +134,10 @@ func (q *Queue[T]) Pop() (T, bool) {
 //
 // For graceful shutdown that processes remaining items, use DrainAndShutdown instead.
 func (q *Queue[T]) Close() {
-	q.mu.Lock()
-	q.closed = true
-	// cancelled under the lock, so whoever sees the queue closed also sees it
-	if q.internalCtxCancel != nil {
-		q.internalCtxCancel()
-	}
-	q.mu.Unlock()
-	q.cond.Broadcast()
+	q.engine.source.close()
 }
 
-// Serve starts the worker pool and begins processing items from the queue.
+// Serve starts the workers and begins processing items from the queue.
 //
 // It starts the configured number of workers in separate goroutines and creates
 // a dispatcher that pulls items from the queue and sends them to workers.
@@ -362,18 +165,7 @@ func (q *Queue[T]) Close() {
 //	// Gracefully shutdown when done
 //	q.DrainAndShutdown(context.Background())
 func (q *Queue[T]) Serve(ctx context.Context) {
-	newCtx, newCancel := context.WithCancel(ctx)
-	q.mu.Lock()
-	q.internalCtx = newCtx
-	q.internalCtxCancel = newCancel
-	q.workCtx, q.workCancel = context.WithCancel(context.WithoutCancel(q.internalCtx))
-	q.mu.Unlock()
-	// wakes the dispatcher when ctx is cancelled
-	context.AfterFunc(newCtx, q.Close)
-
-	q.startDispatcher(q.internalCtx)
-
-	q.startWorkers()
+	q.engine.serve(ctx)
 }
 
 // Shutdown closes the queue immediately and stops all workers.
@@ -393,19 +185,7 @@ func (q *Queue[T]) Serve(ctx context.Context) {
 //	  log.Printf("shutdown timeout: %v", err)
 //	}
 func (q *Queue[T]) Shutdown(ctx context.Context) error {
-	q.Close()
-	done := make(chan struct{})
-	go func() {
-		q.workersWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		q.cancelWork()
-		return ctx.Err()
-	}
+	return q.engine.shutdown(ctx)
 }
 
 // DrainAndShutdown gracefully shuts down the queue by processing all remaining items
@@ -428,31 +208,5 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 //		log.Println("drain timeout, some items may be lost")
 //	}
 func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
-	q.mu.Lock()
-	// a queue which is already closed may still have items running
-	closed := q.stopped()
-	q.draining = true
-	q.cond.Broadcast()
-	q.mu.Unlock()
-
-	done := make(chan struct{})
-	go func() {
-		q.workersWG.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		// closed before the drain, or before every item was processed
-		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
-			return ErrQueueClosed
-		}
-		q.Close()
-		return nil
-	case <-ctx.Done():
-		// closed first, so that a freed worker does not start another item
-		q.Close()
-		q.cancelWork()
-		return ctx.Err()
-	}
+	return q.engine.drainAndShutdown(ctx)
 }

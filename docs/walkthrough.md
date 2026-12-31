@@ -1,8 +1,19 @@
 # garden: code walkthrough
 
-A line-by-line tour of how `queue.go` works, from the public API down to the
-concurrency primitives. Read it after the [README](../README.md) if you want to
-understand *why* each piece exists.
+A tour of how `Queue` works, from the public API down to the concurrency primitives, and
+of what `PersistentQueue` adds to it.
+Read it after the [README](../README.md) if you want to understand *why* each piece
+exists.
+
+The code is split in layers, and `PersistentQueue` shares all but the first:
+
+| File | Role |
+|---|---|
+| `queue.go` | public API of `Queue` |
+| `engine.go` | lifecycle: serving and shutting down |
+| `source.go` | the input buffer and the state of the queue |
+| `internal/scheds/scheduler.go` | dispatcher, workers and retries |
+| `internal/lib` | FIFO and rate limiter |
 
 ## Types and configuration
 
@@ -14,16 +25,11 @@ type (
 )
 ```
 
-Three function types define the whole knobs surface of the library:
-
 - `WorkerFn` -- the actual work. It receives a context and one item, and returns an
   error when the work failed. The error is what drives the retry logic.
 - `DeadLetterFn` -- a sink for work that never succeeded. Called with the item, the
   last error, and how many retries were made.
 - `BackoffFn` -- maps the retry number to how long to sleep before trying again.
-
-They are mutually independent so you can configure retries without a backoff, or a
-dead-letter handler without retries, and everything still works.
 
 ```go
 type queueJob[T any] struct {
@@ -34,377 +40,309 @@ type queueJob[T any] struct {
 }
 ```
 
-Note that the queue stores `queueJob`, not the bare item `T`. This is the key detail
-that makes retries possible: when a job fails, it is re-queued **with its accumulated
-attempt count**, so the next worker to pick it up knows how many times it has already
-been tried. `lastErr` and `lastRetry` are internal bookkeeping about the previous
-failure.
-
-## The Queue struct
+The queue stores `queueJob`, not the bare item `T`. This is what makes retries possible:
+a failed job is re-queued **with its accumulated attempt count**.
 
 ```go
 type Queue[T any] struct {
-	mu              sync.Mutex
-	cond            *sync.Cond
-	workersWG       sync.WaitGroup
-	dispatchedItems chan queueJob[T]
+	engine engine[T]
+}
 
-	closed   bool
-	draining bool
-
-	internalCtx       context.Context
-	internalCtxCancel context.CancelFunc
-	workCtx           context.Context
-	workCancel        context.CancelFunc
-
-	jobs        []queueJob[T]
-	pendingJobs atomic.Int64
-	workerFn    func(context.Context, T) error
-	workerCount int
-
-	retriesEnabled bool
-	maxRetries     int
-	backoffFn      func(int) time.Duration
-	onDeadLetterFn func(item T, err error, attempts int)
-
-	// rate limit
-	useRateLimit bool
-	rateLimiter  *lib.RateLimiter
+type engine[T any] struct {
+	source    *localSource[T]
+	scheduler *scheds.Scheduler[queueJob[T]]
 }
 ```
 
-The struct mixes a few concerns:
-
-1. **The input buffer**: `jobs` (`[]queueJob[T]`) guarded by `mu`, woken by `cond`.
-2. **The fan-out**: `dispatchedItems` (a bounded channel) and `workersWG`, which tracks
-   both the dispatcher and the worker goroutines.
-3. **The policy knobs**: `maxRetries`, `backoffFn`, `onDeadLetterFn`, plus
-   `retriesEnabled` and the `useRateLimit`/`rateLimiter` pair, configured via the
-   chainable `With*` methods.
-4. **The lifecycle plumbing**: `closed`/`draining` (two flavours of "no more pushes",
-   read and written under `mu`) and `internalCtx`/`internalCtxCancel`, the queue's own
-   context derived from the caller's `Serve(ctx)` context. A second pair,
-   `workCtx`/`workCancel`, is the context handed to the workers.
-5. **The bookkeeping**: `pendingJobs` (`atomic.Int64`), which counts how many *fresh*
-   jobs are still outstanding -- this is what lets the dispatcher distinguish "the
-   buffer is empty" from "the buffer is empty but retries are about to be re-queued".
-
-## Construction and configuration
+`Queue` only holds an `engine`, which pairs the **source**, where items wait, with the
+**scheduler**, which runs them. The configuration methods write into one of the two:
 
 ```go
 func NewQueue[T any](fn WorkerFn[T], count int) *Queue[T] {
 	if count <= 0 {
 		panic("garden: worker count must be positive")
 	}
-	q := &Queue[T]{}
-	q.cond = sync.NewCond(&q.mu)
-	q.workerFn = fn
-	q.workerCount = count
+	q := &Queue[T]{engine: newEngine(fn, count)}
+	q.engine.scheduler.Buffer = dispatchBuffer
 	return q
 }
-```
 
-A queue starts inert -- no goroutines are spawned until `Serve`. `NewQueue` only stores
-the worker function and the pool size, and panics if the size is not positive.
-`sync.NewCond(&q.mu)` binds the condition variable
-to the same mutex that protects `jobs`, which is required for `Wait`/`Broadcast` to work.
-
-```go
 func (q *Queue[T]) WithRetries(r int) *Queue[T] {
-	q.maxRetries = r
-	q.retriesEnabled = true
+	q.engine.source.maxRetries = r
+	return q
+}
+
+func (q *Queue[T]) OnDeadLetter(dt func(item T, err error, retries int)) *Queue[T] {
+	q.engine.scheduler.OnFailureHook = nil
+	if dt != nil {
+		q.engine.scheduler.OnFailureHook = func(_ context.Context, job queueJob[T], err error) {
+			dt(job.item, err, job.attempts)
+		}
+	}
 	return q
 }
 ```
 
-`WithRetries` does two things: it stores the limit and flips `retriesEnabled`. The flag
-matters because `maxRetries` alone is ambiguous -- is retrying disabled because the limit
-is 0, or is someone deliberately retrying zero times? With the flag, retries only ever
-happen when the caller *asked* for them.
+A queue starts inert: no goroutines are spawned until `Serve`. These methods do not
+lock, so call them before `Serve`.
+
+## The source: buffer and state
 
 ```go
-func (q *Queue[T]) WithRateLimit(items int, interval time.Duration) *Queue[T] {
-	q.rateLimiter = lib.NewRateLimiter(items, interval)
-	q.useRateLimit = true
-	return q
+type localSource[T any] struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+	fifo *lib.Fifo[queueJob[T]]
+
+	maxRetries int
+	// accepted items that have not succeeded or failed yet
+	pending atomic.Int64
+
+	closed   bool
+	draining bool
+
+	// set by start
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 ```
 
-`WithRateLimit` installs a token-bucket limiter (see below) and remembers it. Each `With*`
-method returns `*Queue[T]` for chaining:
+`fifo` is a slice-backed queue, so producers never block. `mu` guards it and the flags,
+and `cond` wakes whoever is waiting for an item. `pending` counts the accepted items
+which have not finished: it tells "the buffer is empty" from "the buffer is empty, but a
+retry may still arrive". It is atomic so that workers can finish items without
+competing for the lock.
 
 ```go
-q := garden.NewQueue(sendEmail, 4).
-	WithRetries(3).
-	WithBackoff(exponential).
-	OnDeadLetter(handleDead).
-	WithRateLimit(10, time.Second)
-```
-
-There is no locking in these methods -- they are meant to be called once, on a fresh
-queue, before `Serve`. The configuration is read by the workers, so mutating it
-concurrently with running workers would be a data race.
-
-## Pushing and popping: the slice buffer
-
-```go
-func (q *Queue[T]) stopped() bool {
-	return q.closed || (q.internalCtx != nil && q.internalCtx.Err() != nil)
-}
-
-func (q *Queue[T]) pushJobInternal(j queueJob[T]) error {
-	q.mu.Lock()
-	if q.stopped() {
-		q.mu.Unlock()
+func (s *localSource[T]) accepting() error {
+	if s.stopped() {
 		return ErrQueueClosed
 	}
-
-	if q.draining && j.attempts == 0 {
-		q.mu.Unlock()
+	if s.draining {
 		return ErrQueueDraining
 	}
+	return nil
+}
 
-	// only accepted items are pending, and retries are already counted
-	if j.attempts == 0 {
-		q.pendingJobs.Add(1)
+func (s *localSource[T]) add(jobs ...queueJob[T]) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.accepting(); err != nil {
+		return err
 	}
-	q.jobs = append(q.jobs, j)
-	q.mu.Unlock()
-	q.cond.Signal()
+	for _, job := range jobs {
+		s.fifo.Push(job)
+	}
+	s.pending.Add(int64(len(jobs)))
+	if len(jobs) == 1 {
+		s.cond.Signal()
+	} else {
+		s.cond.Broadcast()
+	}
+	return nil
+}
+
+func (s *localSource[T]) pushJob(job queueJob[T]) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrQueueClosed
+	}
+	s.fifo.Push(job)
+	s.cond.Signal()
 	return nil
 }
 ```
 
-`pushJobInternal` is the internal enqueue primitive, and `stopped` covers both an explicit
-`Close` and a cancelled `Serve` context. The public `Push` wraps it with a fresh job
-whose `attempts` start at zero:
+- `add` takes new items (`Push`, `Restore`). It refuses them once the queue is closed or
+  draining, and counts them as pending.
+- `pushJob` takes a job which is already counted, such as a retry. It is accepted during
+  a drain.
 
 ```go
-func (q *Queue[T]) Push(item T) error {
-	newJob := queueJob[T]{
-		item:     item,
-		attempts: 0, // new job
+func (s *localSource[T]) Done(queueJob[T]) {
+	if s.pending.Add(-1) > 0 {
+		return
 	}
-	return q.pushJobInternal(newJob)
+	// locked, so a waiter cannot miss this between its check and its Wait
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cond.Broadcast()
 }
 ```
 
-Three details are worth stopping on:
-
-- **The draining guard only rejects fresh jobs.** The condition is
-  `q.draining && j.attempts == 0`. A retry (which carries `attempts > 0`) is still
-  accepted during a drain, so in-flight work can be re-queued until the drain truly
-  finishes. New external work, meanwhile, is refused with `ErrQueueDraining`.
-- **`pendingJobs` counts accepted fresh jobs only.** It is incremented after both guards,
-  so a refused push never leaves the counter waiting for a job that does not exist.
-  Retries never touch it, because a retry is the *same* job still being tracked.
-- **`cond.Signal()` wakes one waiting caller**, not all of them, because a single item
-  only needs one consumer.
+`Done` only takes the lock for the last pending item. Locking before the broadcast
+matters: a waiter which has just read the counter is guaranteed to be inside `Wait`.
 
 ```go
-func (q *Queue[T]) popJob() (queueJob[T], bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for len(q.jobs) == 0 && !q.stopped() && !q.draining {
-		q.cond.Wait()
+func (s *localSource[T]) Next(_ context.Context) (queueJob[T], bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for s.fifo.Size() == 0 && !s.stopped() && !(s.draining && s.pending.Load() == 0) {
+		s.cond.Wait()
 	}
-	var zero queueJob[T]
-	if q.stopped() || len(q.jobs) == 0 {
+
+	if s.stopped() || s.fifo.Size() == 0 {
+		var zero queueJob[T]
 		return zero, false
 	}
-	job := q.jobs[0]
-	q.jobs[0] = zero
-	q.jobs = q.jobs[1:]
-	if cap(q.jobs) > 64 && len(q.jobs) <= cap(q.jobs)/4 {
-		newJobs := make([]queueJob[T], len(q.jobs), len(q.jobs)*2)
-		copy(newJobs, q.jobs)
-		q.jobs = newJobs
-	}
-	return job, true
+
+	return s.fifo.Pop()
 }
 
-func (q *Queue[T]) Pop() (T, bool) {
-	job, status := q.popJob()
-	if status {
-		// the caller takes the item over, so a drain must not wait for it
-		q.pendingJobs.Add(-1)
+func (s *localSource[T]) take() (queueJob[T], bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for s.fifo.Size() == 0 && !s.stopped() && !s.draining {
+		s.cond.Wait()
 	}
-	return job.item, status
+
+	if s.stopped() || s.fifo.Size() == 0 {
+		var zero queueJob[T]
+		return zero, false
+	}
+
+	if s.pending.Add(-1) == 0 {
+		s.cond.Broadcast()
+	}
+	return s.fifo.Pop()
 }
 ```
 
-`popJob` is the dequeuing side. Three idiomatic `sync.Cond` points worth noting:
+Both block on the condition variable, in a loop, because Go's `Cond` requires the
+predicate to be checked again after waking up. They differ in when they give up:
 
-1. **The guard loop.** `cond.Wait()` releases `mu` while sleeping and reacquires it
-   before returning. Waiters must re-check the predicate in a loop, because Go's `Cond`
-   (like pthreads) allows spurious wakeups regardless of `Signal`/`Broadcast`.
-2. **The exit condition.** The loop exits when there is an item, or the queue is
-   stopped, **or it is `draining` and the buffer ran out**. The `!q.draining` term is
-   what makes a clean drain terminate. A stopped queue returns `(zero, false)` even with
-   items still buffered: that is how they are discarded.
-3. **O(1) dequeuing.** `q.jobs[1:]` drops the front element by reslicing the backing
-   array instead of copying. The slot is zeroed first, so it does not keep the item
-   alive, and the slice is reallocated once it is mostly empty.
+- `Next` feeds the scheduler. During a drain it keeps waiting while items are pending.
+- `take` backs the public `Pop`. The caller takes the item over, so it stops being
+  pending, and an empty buffer during a drain ends the wait.
 
-The public `Pop` also decrements `pendingJobs`: the caller takes the item over, so no
-drain should wait for it.
+A stopped queue returns `false` even with items still buffered: that is how they are
+discarded.
 
-## The dispatcher and workers
+## The scheduler
 
 ```go
-func (q *Queue[T]) startDispatcher(ctx context.Context) {
-	q.dispatchedItems = make(chan queueJob[T], 100)
-	q.workersWG.Go(func() {
-		defer close(q.dispatchedItems)
+func (s *Scheduler[T]) Start(ctx context.Context) {
+	s.workCtx, s.workCancel = context.WithCancel(context.WithoutCancel(ctx))
+	s.ctx = ctx
+	s.dispatchedJobs = make(chan T, cmp.Or(s.Buffer, s.WorkerCount))
+	s.wg.Go(func() {
+		defer close(s.dispatchedJobs)
 		for {
-			item, ok := q.popJob()
+			item, ok := s.Source.Next(ctx)
 			if !ok {
-				if q.isStopped() || q.pendingJobs.Load() == 0 {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-				continue
+				return
 			}
 			select {
-			case q.dispatchedItems <- item:
-			case <-ctx.Done():
+			case s.dispatchedJobs <- item:
+			case <-s.ctx.Done():
 				return
 			}
 		}
 	})
-}
-```
 
-The dispatcher is the bridge between the unbounded buffer and the bounded channel. It
-also allocates the channel (capacity 100) -- everything downstream depends on that
-channel existing, so it is created where it is first used.
-
-The loop is where `pendingJobs` earns its keep. A stopped queue makes the dispatcher
-exit immediately. But during a *drain*, `popJob` can return `!ok` while retries are still
-in flight: a failed job is about to re-queue itself, and if the dispatcher exits now,
-that retry never gets processed. `pendingJobs` is still non-zero in that window, so the
-dispatcher sleeps 10ms and pops again -- it only bails out when the counter hits zero,
-meaning no fresh job is either queued, dispatched, or being retried.
-
-The `select` makes the dispatcher cancellation-aware as well: if the context is done
-*and* the channel is full, it bails out instead of blocking forever. When the dispatcher
-returns, `defer close(q.dispatchedItems)` closes the channel, which terminates every
-worker's `for job := range` loop.
-
-`q.workersWG.Go` (the `WaitGroup.Go` helper added in Go 1.25) registers and runs the
-function in a goroutine, so `workersWG.Wait()` covers the dispatcher too.
-
-```go
-func (q *Queue[T]) startWorkers() {
-	for i := 0; i < q.workerCount; i++ {
-		q.workersWG.Add(1)
-		go func(id int, items <-chan queueJob[T]) {
-			defer q.workersWG.Done()
-			for job := range items {
-				if q.useRateLimit && q.internalCtx.Err() == nil {
-					// an error means the queue stopped, which is checked below
-					_ = q.rateLimiter.Wait(q.internalCtx)
+	for i := 0; i < s.WorkerCount; i++ {
+		s.wg.Add(1)
+		go func(id int, items <-chan T) {
+			defer s.wg.Done()
+			for item := range items {
+				if s.UseRateLimit && ctx.Err() == nil {
+					// an error means ctx was cancelled, which is checked below
+					_ = s.Limiter.Wait(ctx)
 				}
-				if q.internalCtx.Err() != nil {
+				if ctx.Err() != nil {
 					continue
 				}
-				q.processJob(job)
+				s.processJob(item)
 			}
-		}(i, q.dispatchedItems)
+		}(i, s.dispatchedJobs)
 	}
 }
 ```
 
-`startWorkers` spawns `workerCount` goroutines that all read from the same channel. Go's
-channel semantics do the scheduling: each worker blocks on receive until the dispatcher
-delivers a job, so work goes to whatever worker is free first.
+`Start` spawns one dispatcher and `WorkerCount` workers. The dispatcher moves jobs from
+the source to a bounded channel (capacity 100 for `Queue`). When the source has no more
+jobs, it closes the channel, which ends every worker's `range` loop.
 
-Before each job, the worker optionally consults the rate limiter (see below). Once the
-internal context is cancelled, the worker starts nothing else: it only empties the
-channel, discarding the jobs that were already dispatched to it.
+Once `ctx` is cancelled, a worker starts nothing else: it only empties the channel,
+discarding the jobs already dispatched.
 
 ## Retries: processJob
 
 ```go
-func (q *Queue[T]) processJob(job queueJob[T]) {
-	err := q.workerFn(q.workCtx, job.item)
+func (s *Scheduler[T]) processJob(job T) {
+	err := s.WorkerFn(s.workCtx, job)
 
-	// interrupted by the queue: the item neither succeeded nor failed
-	if err != nil && q.workCtx.Err() != nil {
+	// interrupted by CancelWork: the job neither succeeded nor failed
+	if err != nil && s.workCtx.Err() != nil {
 		return
 	}
 
 	if err != nil {
-		if job.attempts < q.maxRetries && q.retriesEnabled {
-			backoff := time.Duration(0)
-			job.attempts++
-			job.lastErr = err
-			job.lastRetry = time.Now()
-
-			if q.backoffFn != nil {
-				backoff = q.backoffFn(job.attempts)
-			}
-			if backoff > 0 {
-				select {
-				case <-time.After(backoff):
-				case <-q.internalCtx.Done():
-					return
-				}
-			}
-
-			// once stopped, the job is discarded like the ones still queued
-			if q.internalCtx.Err() != nil {
+		source, ok := s.Source.(SchedulerSourceWithRetry[T])
+		// supports retry
+		if ok && source.CanRetry(job, err) {
+			s.handleBackoff(job)
+			// Once stopped, the job is abandoned: it neither succeeded nor failed.
+			if s.ctx.Err() != nil {
 				return
 			}
-			if err := q.retryJob(job); err != nil && q.internalCtx.Err() == nil {
-				if q.onDeadLetterFn != nil {
-					q.onDeadLetterFn(job.item, err, job.attempts)
-				}
-				q.pendingJobs.Add(-1)
+			if retryErr := source.EnqueueRetry(s.ctx, job, err); retryErr != nil && s.ctx.Err() == nil {
+				s.onFailure(job, retryErr)
 			}
 			return
 		}
-		if q.onDeadLetterFn != nil {
-			q.onDeadLetterFn(job.item, err, job.attempts)
-		}
-		q.pendingJobs.Add(-1)
+		s.onFailure(job, err)
 		return
 	}
-	q.pendingJobs.Add(-1)
+	s.onSuccess(job)
 }
 ```
 
-This is the heart of the retry behaviour. Walk it case by case:
+- **Success**: the success hook runs, if there is one, and the job is done.
+- **Interrupted** (an error returned after `workCtx` was cancelled): neither retried nor
+  reported as failed.
+- **Permanent failure** (an error wrapped with `Permanent`): `CanRetry` refuses it, so
+  it goes straight to the failure hook.
+- **Failure with retries left**: the worker waits for the backoff and re-queues the job
+  through the same buffer. If the queue stops meanwhile, the job is discarded.
+- **Failure without retries left**: the failure hook runs, which is `OnDeadLetter` in
+  `Queue`.
 
-- **Interrupted** (an error returned after `workCtx` was cancelled): the item is neither
-  retried nor sent to the dead-letter handler. It failed because the queue stopped it.
-- **Success** (`err == nil`): `pendingJobs--` and the worker moves on. The job is gone
-  from the queue.
-- **Failure, retries left** (`attempts < maxRetries` **and** `retriesEnabled`): the
-  attempt counter is bumped *first*, then a backoff delay is computed (`backoffFn` is
-  optional, defaulting to zero) and slept before re-queuing. The job goes back through
-  `retryJob` -- the same buffer it came from. That is what makes retries "just work": no
-  separate retry channel, no infinite loop in the worker; the job rides the normal
-  pipeline again.
-- **Failure, exhausted** (`attempts >= maxRetries`, or retries never enabled): the
-  dead-letter handler is invoked with the item, the last error, and the number of retries,
-  `pendingJobs--`, and the job is dropped.
+With `WithRetries(3)` a job runs at most 4 times. `attempts` counts retries, so
+`OnDeadLetter` receives `3` after those 4 runs.
 
-Four details are easy to miss:
+```go
+func (s *localSource[T]) CanRetry(job queueJob[T], err error) bool {
+	var permanent *permanentError
+	return !errors.As(err, &permanent) && job.attempts < s.maxRetries
+}
 
-1. **The counting semantics.** With `WithRetries(3)`, a job runs at most 4 times:
-   attempts 0, 1, and 2 pass the `< 3` check (each followed by one re-queue), and the
-   4th run -- `attempts == 3` -- falls through to the dead-letter path. Despite its name,
-   `attempts` counts retries, so `OnDeadLetter` receives `3` after those 4 runs.
-2. **`retriesEnabled` gates the whole path.** Unlike older versions where `maxRetries`
-   alone decided, retrying now requires an explicit `WithRetries` call. A job pushed to a
-   queue that never called `WithRetries` fails straight into the dead-letter handler.
-3. **The backoff sleep is cancellation-aware.** It is not a bare `time.Sleep`: the
-   `select` watches the internal context, so a `Close()` (hard shutdown) interrupts a
-   long backoff immediately -- the worker returns and never re-queues the job.
-4. **`pendingJobs` is decremented once per finished job**: success or dead letter. A job
-   abandoned because the queue stopped is neither: it is discarded without calling
-   `OnDeadLetter`, and the counter no longer matters.
+func (s *localSource[T]) EnqueueRetry(_ context.Context, job queueJob[T], err error) error {
+	job.attempts++
+	job.lastErr = err
+	job.lastRetry = time.Now()
+	return s.pushJob(job)
+}
+
+func (e engine[T]) setBackoff(b func(int) time.Duration) {
+	if b == nil {
+		e.scheduler.OnBackoffHook = nil
+		return
+	}
+	e.scheduler.OnBackoffHook = func(job queueJob[T], ctx context.Context) {
+		// attempts is incremented only when the job is re-enqueued
+		if backoff := b(job.attempts + 1); backoff > 0 {
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+			}
+		}
+	}
+}
+```
 
 ## Rate limiting
 
@@ -495,128 +433,176 @@ it is not doing other work, but the cap is exactly what was asked for.
 ## Serve and shutdown
 
 ```go
-func (q *Queue[T]) Serve(ctx context.Context) {
-	newCtx, newCancel := context.WithCancel(ctx)
-	q.mu.Lock()
-	q.internalCtx = newCtx
-	q.internalCtxCancel = newCancel
-	q.workCtx, q.workCancel = context.WithCancel(context.WithoutCancel(q.internalCtx))
-	q.mu.Unlock()
-	// wakes the dispatcher when ctx is cancelled
-	context.AfterFunc(newCtx, q.Close)
+func (e engine[T]) serve(ctx context.Context) {
+	e.scheduler.Start(e.source.start(ctx))
+}
 
-	q.startDispatcher(q.internalCtx)
-
-	q.startWorkers()
+func (s *localSource[T]) start(parent context.Context) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	s.ctx, s.cancel = ctx, cancel
+	context.AfterFunc(ctx, s.close)
+	return ctx
 }
 ```
 
-`Serve` wires everything together:
+There are two contexts for two questions:
 
-1. **Derive the internal context.** The dispatcher, workers, backoff sleeps, and rate
-   limiter all observe `internalCtx`, a child of the caller's `ctx`. It is stored under
-   `mu` because `Push` reads it.
-2. **Derive the worker context.** `workCtx` is what `workerFn` receives. It comes from
-   `context.WithoutCancel`, so it keeps the values of `ctx` but not its cancellation or
-   deadline: stopping the queue lets running items finish. Only `cancelWork` cancels
-   it, when a shutdown deadline expires.
-3. **Register `Close` with `context.AfterFunc`**, so cancelling the context also wakes a
-   dispatcher blocked in `cond.Wait()`, which no context can interrupt by itself.
-4. **Start the dispatcher**, which also allocates the bounded channel (capacity 100).
-5. **Start the workers** so they are waiting on the channel.
+- the one derived in `start` answers "may another item start?". It is cancelled with the
+  `Serve` context or by `Close`, and `context.AfterFunc` closes the source so that a
+  waiting dispatcher wakes up;
+- `workCtx`, created in `Start` with `context.WithoutCancel`, is what the worker
+  function receives. It keeps the values of the `Serve` context, and only `CancelWork`
+  cancels it.
 
 ```go
-func (q *Queue[T]) Close() {
-	q.mu.Lock()
-	q.closed = true
-	// cancelled under the lock, so whoever sees the queue closed also sees it
-	if q.internalCtxCancel != nil {
-		q.internalCtxCancel()
+func (s *localSource[T]) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	// cancelled under the lock, so whoever sees the source closed also sees it
+	if s.cancel != nil {
+		s.cancel()
 	}
-	q.mu.Unlock()
-	q.cond.Broadcast()
+	s.cond.Broadcast()
 }
-```
 
-`Close` does two things. It sets the flag and cancels `internalCtx`, which wakes any
-sleeping backoff or rate-limit wait. Then it **broadcasts** -- differently from `Push`'s
-`Signal`: we want *every* blocked `popJob` to observe the closed flag and return `false`.
-
-```go
-func (q *Queue[T]) Shutdown(ctx context.Context) error {
-	q.Close()
-	done := make(chan struct{})
-	go func() {
-		q.workersWG.Wait()
-		close(done)
-	}()
+func (e engine[T]) shutdown(ctx context.Context) error {
+	e.source.close()
 	select {
-	case <-done:
+	case <-e.wait():
 		return nil
 	case <-ctx.Done():
-		q.cancelWork()
+		e.scheduler.CancelWork()
 		return ctx.Err()
 	}
 }
-
-func (q *Queue[T]) cancelWork() {
-	if q.workCancel != nil {
-		q.workCancel()
-	}
-}
 ```
 
-`Shutdown` is "fast shutdown": it closes immediately, discarding every item not yet
-started, and then waits for the running ones to finish. The goroutine watching
-`workersWG.Wait()` decouples the blocking wait from context cancellation -- `Wait` cannot
-be interrupted, so it runs in the background and the `select` decides what to report.
-
-If `ctx` wins, `cancelWork` asks the running items to stop. It checks for `nil` because
-without `Serve` there is no worker context.
+`Shutdown` closes the queue and waits for the running items. If `ctx` wins,
+`CancelWork` asks them to stop.
 
 ```go
-func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
-	q.mu.Lock()
+func (e engine[T]) drainAndShutdown(ctx context.Context) error {
 	// a queue which is already closed may still have items running
-	closed := q.stopped()
-	q.draining = true
-	q.cond.Broadcast()
-	q.mu.Unlock()
-
-	done := make(chan struct{})
-	go func() {
-		q.workersWG.Wait()
-		close(done)
-	}()
+	closed := e.source.enableDraining() != nil
+	// the source is closed on every path, which also releases its context
+	defer e.source.close()
 
 	select {
-	case <-done:
+	case <-e.wait():
 		// closed before the drain, or before every item was processed
-		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
+		if closed || e.source.abandoned() {
 			return ErrQueueClosed
 		}
-		q.Close()
 		return nil
 	case <-ctx.Done():
 		// closed first, so that a freed worker does not start another item
-		q.Close()
-		q.cancelWork()
+		e.source.close()
+		e.scheduler.CancelWork()
 		return ctx.Err()
 	}
 }
+
+func (e engine[T]) wait() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		e.scheduler.WaitRoutines()
+		close(done)
+	}()
+	return done
+}
 ```
 
-`DrainAndShutdown` is the graceful counterpart. The differences from `Shutdown`:
+`DrainAndShutdown` sets `draining` instead of `closed`: new items are refused, while the
+accepted ones and their retries are still processed. On timeout the source is closed
+**before** `CancelWork`, or a worker freed by the cancellation could start another item.
+`ErrQueueClosed` means something else stopped the queue before the drain finished.
 
-- It sets `draining` instead of `closed`, and **broadcasts immediately** so any blocked
-  `popJob` wakes up and re-checks its predicate. Meanwhile `Push` starts returning
-  `ErrQueueDraining`, but retries are still accepted.
-- The dispatcher relies on `pendingJobs`: "buffer empty, counter zero" means the drain is
-  done; "buffer empty, counter non-zero" means a retry may still be re-queued.
-- Every path closes the queue. On timeout, `Close()` comes **before** `cancelWork()`:
-  otherwise a worker freed by the cancellation could start another item.
-- `ErrQueueClosed` is returned if something else stopped the queue before the drain
-  finished, such as cancelling the `Serve` context. It still waits for the running items.
+## PersistentQueue
 
-That draining state is what separates this shutdown from a hard close: the queue accepts
-no *new* work but finishes the work it already committed to, including retries.
+`PersistentQueue` uses the same source, engine and scheduler as `Queue`. What it adds is
+the calls to your hooks, so that the state of each item survives the process.
+
+```go
+func NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
+	if count <= 0 {
+		return nil, errors.New("count must be positive")
+	}
+	if h.CommitSuccess == nil {
+		return nil, errors.New("CommitSuccess is required")
+	}
+
+	sq := &PersistentQueue[T]{engine: newEngine(fn, count), hooks: h}
+
+	sq.engine.scheduler.OnSuccessHook = func(ctx context.Context, qj queueJob[T]) {
+		ctx = context.WithoutCancel(ctx)
+		if err := sq.hooks.CommitSuccess(ctx, qj.item); err != nil {
+			sq.hookError(ctx, qj.item, fmt.Errorf("commit success: %w", err))
+		}
+	}
+
+	if sq.hooks.CommitFailed != nil {
+		sq.engine.scheduler.OnFailureHook = func(ctx context.Context, qj queueJob[T], err error) {
+			ctx = context.WithoutCancel(ctx)
+			if hookErr := sq.hooks.CommitFailed(ctx, qj.item, err, qj.attempts); hookErr != nil {
+				sq.hookError(ctx, qj.item, fmt.Errorf("commit failed: %w", hookErr))
+			}
+		}
+	}
+
+	return sq, nil
+}
+```
+
+The result of an item is reported through two points of the scheduler: `OnSuccessHook`
+calls `CommitSuccess`, and `OnFailureHook` calls `CommitFailed`. Both hooks get a context
+which is not cancelled with the queue, so the last results can still be saved. An item
+which is discarded or interrupted reaches neither, and stays pending.
+
+```go
+func (sq *PersistentQueue[T]) Push(item T) error {
+	if sq.hooks.CommitPending == nil {
+		return errors.New("Push requires the CommitPending hook")
+	}
+	source := sq.engine.source
+	if err := source.reserve(); err != nil {
+		return err
+	}
+	job := queueJob[T]{item: item}
+	if err := sq.hooks.CommitPending(source.hookContext(), item); err != nil {
+		source.Done(job)
+		return err
+	}
+	// The queue may have been closed meanwhile. The item is already committed,
+	// so it stays pending in the store.
+	if err := source.pushJob(job); err != nil {
+		source.Done(job)
+	}
+	return nil
+}
+```
+
+`Push` records the item before queuing it, in three steps:
+
+1. `reserve` counts the item as pending, so that a drain waits for it while the hook is
+   still running.
+2. `CommitPending` saves it. If that fails, the reservation is released and the item
+   never runs.
+3. `pushJob` queues it. It is accepted during a drain, as the item is already counted.
+
+```go
+func (sq *PersistentQueue[T]) Restore(items ...T) error {
+	jobs := make([]queueJob[T], len(items))
+	for i, item := range items {
+		jobs[i] = queueJob[T]{item: item}
+	}
+	return sq.engine.source.add(jobs...)
+}
+```
+
+`Restore` queues items which the store already has as pending, so it calls no hook. It is
+how a new run picks up what a previous one left behind. The queue never reads the store
+itself, and does not detect duplicates.
+

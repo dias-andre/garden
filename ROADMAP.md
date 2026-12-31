@@ -8,16 +8,7 @@ API.
 "Breaks API" means that existing code would stop compiling. Changes in behaviour are
 pointed out separately.
 
-## v0.2.0 (priority)
-
-### Permanent errors
-
-- **Applies to:** both queues
-- **Problem:** every error is retried, including ones which can never succeed, such as an
-  SMTP 5xx reply.
-- **Idea:** the worker returns `garden.Permanent(err)` to fail at once. `errors.Is` and
-  `errors.As` still see the original error.
-- **Breaks API:** no.
+## v0.3.0 (priority)
 
 ### Backoff without holding the worker
 
@@ -36,23 +27,6 @@ pointed out separately.
 - **Idea:** an optional `OnRetry` hook with the item, the error and the retry number,
   which lets the store keep the count. A separate restore method would accept that count
   (`PersistentQueue` only). `CommitSuccess` keeps its signature.
-- **Breaks API:** no.
-
-### Optional `CommitPending`
-
-- **Applies to:** `PersistentQueue`
-- **Problem:** it is required even when the queue is only fed by `Restore`.
-- **Idea:** accept a nil hook, and make `Push` return an error without it, so that nothing
-  is queued unrecorded.
-- **Breaks API:** no.
-
-### Documentation
-
-- **Applies to:** `PersistentQueue`
-- **Problem:** the walkthrough does not cover it, and no example shows how to shut it
-  down.
-- **Idea:** add it to the walkthrough, and show Ctrl+C with `signal.NotifyContext`,
-  explaining when to use `Shutdown` or `DrainAndShutdown`.
 - **Breaks API:** no.
 
 ## Later
