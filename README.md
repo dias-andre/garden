@@ -2,14 +2,19 @@
 
 ![Go](https://img.shields.io/badge/go-%2300ADD8.svg?style=for-the-badge&logo=go&logoColor=white)
 
-A small, generic worker pool for Go. The name is a reminder that this is meant for
-gardens, not factories -- small, personal environments where you need a handful of
-goroutines processing items without the overhead of a full message broker or job queue.
+Background job processing for Go, with retries, backoff, dead letters, rate limiting
+and graceful shutdown. It runs inside your own process and has zero dependencies.
 
-If you are building a distributed system that processes millions of jobs per second,
-this is not the tool. If you need a clean way to fan out work across a few workers in
-a script, a CLI, a small service, or a side project, garden gets the job done with zero
-dependencies.
+The name is a reminder that this is meant for gardens, not factories: a script, a CLI, a
+small service or a side project, where running a message broker would be too much. If you
+are building a distributed system which processes millions of jobs per second, this is
+not the tool.
+
+There are two queues:
+
+- `Queue` keeps the items in memory.
+- `PersistentQueue` also records the state of each item through hooks you write, in the
+  storage of your choice.
 
 [garden-send](https://github.com/dias-andre/garden-send) is a proof of concept built on
 garden: it sends an e-mail campaign and uses `PersistentQueue` to keep the delivery state
