@@ -25,7 +25,7 @@ type SchedulerSourceWithRetry[T any] interface {
 type Scheduler[T any] struct {
 	WorkerCount int
 	Source      SchedulerSource[T]
-	WorkerFn    func(T) error
+	WorkerFn    func(context.Context, T) error
 
 	UseRateLimit bool
 	Limiter      *lib.RateLimiter
@@ -34,8 +34,10 @@ type Scheduler[T any] struct {
 	OnSuccessHook func(context.Context, T)
 	OnBackoffHook func(T, context.Context)
 
-	wg  sync.WaitGroup
-	ctx context.Context
+	wg         sync.WaitGroup
+	ctx        context.Context
+	workCtx    context.Context
+	workCancel context.CancelFunc
 
 	dispatchedJobs chan T
 }
@@ -61,7 +63,11 @@ func (s *Scheduler[T]) handleBackoff(job T) {
 }
 
 func (s *Scheduler[T]) processJob(job T) {
-	err := s.WorkerFn(job)
+	err := s.WorkerFn(s.workCtx, job)
+
+	if err != nil && s.workCtx.Err() != nil {
+		return
+	}
 
 	if err != nil {
 		source, ok := s.Source.(SchedulerSourceWithRetry[T])
@@ -97,6 +103,7 @@ func (s *Scheduler[T]) WaitRoutines() {
 // jobs finish, and no other job is started. The Source must also make Next
 // return false once ctx is cancelled.
 func (s *Scheduler[T]) Start(ctx context.Context) {
+	s.workCtx, s.workCancel = context.WithCancel(context.WithoutCancel(ctx))
 	s.ctx = ctx
 	s.dispatchedJobs = make(chan T, s.WorkerCount)
 	s.wg.Go(func() {
@@ -129,5 +136,11 @@ func (s *Scheduler[T]) Start(ctx context.Context) {
 				s.processJob(item)
 			}
 		}(i, s.dispatchedJobs)
+	}
+}
+
+func (s *Scheduler[T]) CancelWork() {
+	if s.workCancel != nil {
+		s.workCancel()
 	}
 }

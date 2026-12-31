@@ -134,7 +134,7 @@ func (r *runs) of(id int) int {
 	return r.counts[id]
 }
 
-func newStoreQueue(t *testing.T, workers int, h garden.PersistentHooks[int], fn func(int) error) *garden.PersistentQueue[int] {
+func newStoreQueue(t *testing.T, workers int, h garden.PersistentHooks[int], fn func(context.Context, int) error) *garden.PersistentQueue[int] {
 	t.Helper()
 	q, err := garden.NewPersistentQueue(fn, workers, h)
 	if err != nil {
@@ -164,7 +164,7 @@ func TestStore_ConcurrentProducersWithFailures(t *testing.T) {
 	store, ran := newMemStore(), &runs{}
 
 	// by id: always fails, fails once, or succeeds
-	q := newStoreQueue(t, 16, store.hooks(), func(id int) error {
+	q := newStoreQueue(t, 16, store.hooks(), func(_ context.Context, id int) error {
 		n := ran.add(id)
 		if id%5 == 0 || (id%3 == 0 && n == 1) {
 			return fmt.Errorf("item %d, run %d", id, n)
@@ -207,7 +207,7 @@ func TestStore_ConcurrentProducersWithFailures(t *testing.T) {
 func TestStore_RepeatedRestarts(t *testing.T) {
 	const restarts, perRun = 20, 100
 	store, ran := newMemStore(), &runs{}
-	worker := func(id int) error {
+	worker := func(_ context.Context, id int) error {
 		ran.add(id)
 		time.Sleep(50 * time.Microsecond)
 		return nil
@@ -274,7 +274,7 @@ func TestStore_RepeatedRestarts(t *testing.T) {
 func TestStore_DownOnPush(t *testing.T) {
 	store, ran := newMemStore(), &runs{}
 	store.setFail(func(to status, id int) bool { return to == statusPending && id%2 == 0 })
-	q := newStoreQueue(t, 4, store.hooks(), func(id int) error { ran.add(id); return nil })
+	q := newStoreQueue(t, 4, store.hooks(), func(_ context.Context, id int) error { ran.add(id); return nil })
 	q.Serve(t.Context())
 
 	for id := range 100 {
@@ -313,7 +313,7 @@ func TestStore_DownOnResult(t *testing.T) {
 		defer mu.Unlock()
 		reported = append(reported, id)
 	}
-	worker := func(id int) error {
+	worker := func(_ context.Context, id int) error {
 		ran.add(id)
 		if id == 2 {
 			return errors.New("boom")
@@ -359,7 +359,7 @@ func TestStore_DownOnResult(t *testing.T) {
 // gets all its retries again.
 func TestStore_RestartBetweenRetries(t *testing.T) {
 	store, ran := newMemStore(), &runs{}
-	worker := func(id int) error { ran.add(id); return errors.New("boom") }
+	worker := func(_ context.Context, id int) error { ran.add(id); return errors.New("boom") }
 
 	backingOff := make(chan struct{})
 	q := newStoreQueue(t, 1, store.hooks(), worker).
@@ -398,7 +398,7 @@ func TestStore_RestartBetweenRetries(t *testing.T) {
 // restoring items which are already queued runs them twice.
 func TestStore_RestoringQueuedItemsDuplicates(t *testing.T) {
 	store, ran := newMemStore(), &runs{}
-	q := newStoreQueue(t, 1, store.hooks(), func(id int) error { ran.add(id); return nil })
+	q := newStoreQueue(t, 1, store.hooks(), func(_ context.Context, id int) error { ran.add(id); return nil })
 	if err := q.Push(1); err != nil {
 		t.Fatalf("push err: %v", err)
 	}
@@ -422,7 +422,7 @@ func TestStore_ShutdownLeavesBacklogPending(t *testing.T) {
 	store, ran := newMemStore(), &runs{}
 	started := make(chan struct{}, 10)
 	release := make(chan struct{})
-	q := newStoreQueue(t, 1, store.hooks(), func(id int) error {
+	q := newStoreQueue(t, 1, store.hooks(), func(_ context.Context, id int) error {
 		ran.add(id)
 		started <- struct{}{}
 		<-release

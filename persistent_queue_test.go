@@ -17,7 +17,7 @@ func mockCommitSuccess(_ context.Context, _ int) error { return nil }
 
 func TestPersistentQueue_PushRejected(t *testing.T) {
 	var commits int
-	sq, err := garden.NewPersistentQueue(func(int) error { return nil }, 1, garden.PersistentHooks[int]{
+	sq, err := garden.NewPersistentQueue(func(context.Context, int) error { return nil }, 1, garden.PersistentHooks[int]{
 		CommitPending: func(context.Context, int) error {
 			commits++
 			return nil
@@ -43,7 +43,7 @@ func TestPersistentQueue_DrainWaitsForPush(t *testing.T) {
 	committing := make(chan struct{})
 	release := make(chan struct{})
 	var processed atomic.Int64
-	sq, err := garden.NewPersistentQueue(func(int) error {
+	sq, err := garden.NewPersistentQueue(func(context.Context, int) error {
 		processed.Add(1)
 		return nil
 	}, 1, garden.PersistentHooks[int]{
@@ -89,7 +89,7 @@ func TestPersistentQueue_Processing(t *testing.T) {
 	numWorkers := 8
 	numItems := 10_000
 	var processed atomic.Int64
-	sq, err := garden.NewPersistentQueue(func(i int) error {
+	sq, err := garden.NewPersistentQueue(func(_ context.Context, i int) error {
 		processed.Add(1)
 		return nil
 	}, numWorkers, garden.PersistentHooks[int]{
@@ -132,7 +132,7 @@ func TestPersistentQueue_Failure(t *testing.T) {
 			var failure error
 			var backoffs []int
 
-			sq, err := garden.NewPersistentQueue(func(int) error {
+			sq, err := garden.NewPersistentQueue(func(context.Context, int) error {
 				runs++
 				return fmt.Errorf("run %d", runs)
 			}, 1, garden.PersistentHooks[int]{
@@ -212,7 +212,7 @@ func TestPersistentQueue_Stop(t *testing.T) {
 			started := make(chan struct{}, 10)
 			release := make(chan struct{})
 			var runs, successes, failures atomic.Int64
-			sq, err := garden.NewPersistentQueue(func(int) error {
+			sq, err := garden.NewPersistentQueue(func(context.Context, int) error {
 				runs.Add(1)
 				started <- struct{}{}
 				<-release
@@ -266,7 +266,7 @@ func TestPersistentQueue_Stop(t *testing.T) {
 func TestPersistentQueue_ShutdownInterruptsBackoff(t *testing.T) {
 	backingOff := make(chan struct{})
 	var failures atomic.Int64
-	sq, err := garden.NewPersistentQueue(func(int) error {
+	sq, err := garden.NewPersistentQueue(func(context.Context, int) error {
 		return errors.New("boom")
 	}, 1, garden.PersistentHooks[int]{
 		CommitPending: mockCommitPending,
@@ -317,7 +317,7 @@ func TestPersistentQueue_HookErrors(t *testing.T) {
 				commitCtxErr = ctx.Err()
 				return boom
 			}
-			sq, err := garden.NewPersistentQueue(func(int) error {
+			sq, err := garden.NewPersistentQueue(func(context.Context, int) error {
 				close(started)
 				<-release
 				return tc.workerErr
@@ -358,7 +358,7 @@ func TestPersistentQueue_HookErrors(t *testing.T) {
 func TestPersistentQueue_Restore(t *testing.T) {
 	var commits, successes atomic.Int64
 	var processed []int
-	sq, err := garden.NewPersistentQueue(func(i int) error {
+	sq, err := garden.NewPersistentQueue(func(_ context.Context, i int) error {
 		processed = append(processed, i)
 		return nil
 	}, 1, garden.PersistentHooks[int]{

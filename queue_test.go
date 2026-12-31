@@ -12,7 +12,7 @@ import (
 )
 
 func TestQueue_PushPop(t *testing.T) {
-	q := garden.NewQueue[int](func(item int) error { return nil }, 1)
+	q := garden.NewQueue[int](func(_ context.Context, item int) error { return nil }, 1)
 	_ = q.Push(1)
 	_ = q.Push(2)
 	_ = q.Push(3)
@@ -28,7 +28,7 @@ func TestQueue_NoDuplicateProcessing(t *testing.T) {
 
 	var mu sync.Mutex
 	seen := make(map[int]int)
-	q := garden.NewQueue[int](func(item int) error {
+	q := garden.NewQueue[int](func(_ context.Context, item int) error {
 		mu.Lock()
 		seen[item]++
 		mu.Unlock()
@@ -71,7 +71,7 @@ func TestQueue_NoDuplicateProcessing(t *testing.T) {
 func TestQueue_GracefulShutdown(t *testing.T) {
 	var processed atomic.Int64
 
-	q := garden.NewQueue(func(item int) error {
+	q := garden.NewQueue(func(_ context.Context, item int) error {
 		processed.Add(1)
 		time.Sleep(5 * time.Millisecond)
 		return nil
@@ -100,7 +100,7 @@ func TestQueue_GracefulShutdown(t *testing.T) {
 func TestQueue_RateLimit(t *testing.T) {
 	var processedCount atomic.Int64
 
-	q := garden.NewQueue(func(item int) error {
+	q := garden.NewQueue(func(_ context.Context, item int) error {
 		processedCount.Add(1)
 		return nil
 	}, 5).WithRateLimit(10, time.Second)
@@ -140,7 +140,7 @@ func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 	processedMap := make(map[int]int)
 
 	var mu sync.Mutex
-	q := garden.NewQueue[int](func(item int) error {
+	q := garden.NewQueue[int](func(_ context.Context, item int) error {
 		mu.Lock()
 		processedMap[item] = processedMap[item] + 1
 		mu.Unlock()
@@ -206,7 +206,7 @@ func TestQueue_RetryBackoffDeadLetter(t *testing.T) {
 
 func TestQueue_DrainAfterRejectedPush(t *testing.T) {
 	release := make(chan struct{})
-	q := garden.NewQueue(func(int) error { <-release; return nil }, 1)
+	q := garden.NewQueue(func(context.Context, int) error { <-release; return nil }, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	q.Serve(ctx)
@@ -226,7 +226,7 @@ func TestQueue_DrainAfterRejectedPush(t *testing.T) {
 }
 
 func TestQueue_DrainAfterPop(t *testing.T) {
-	q := garden.NewQueue(func(int) error { return nil }, 1)
+	q := garden.NewQueue(func(context.Context, int) error { return nil }, 1)
 	_ = q.Push(1)
 	if _, ok := q.Pop(); !ok {
 		t.Fatal("expected an item")
@@ -267,7 +267,7 @@ func TestQueue_Stop(t *testing.T) {
 			started := make(chan struct{}, 10)
 			release := make(chan struct{})
 			var runs atomic.Int64
-			q := garden.NewQueue(func(int) error {
+			q := garden.NewQueue(func(context.Context, int) error {
 				runs.Add(1)
 				started <- struct{}{}
 				<-release
@@ -305,7 +305,7 @@ func TestQueue_Stop(t *testing.T) {
 func TestQueue_ShutdownDuringBackoff(t *testing.T) {
 	backingOff := make(chan struct{})
 	var deadLetters atomic.Int64
-	q := garden.NewQueue(func(int) error { return errors.New("boom") }, 1).
+	q := garden.NewQueue(func(context.Context, int) error { return errors.New("boom") }, 1).
 		WithRetries(1).
 		WithBackoff(func(int) time.Duration {
 			close(backingOff)
@@ -327,14 +327,14 @@ func TestQueue_ShutdownDuringBackoff(t *testing.T) {
 }
 
 func TestQueue_ShutdownWithoutServe(t *testing.T) {
-	q := garden.NewQueue(func(int) error { return nil }, 1)
+	q := garden.NewQueue(func(context.Context, int) error { return nil }, 1)
 	if err := q.DrainAndShutdown(t.Context()); err != nil {
 		t.Fatalf("shutdown err: %v", err)
 	}
 }
 
 func TestInvalidConfiguration(t *testing.T) {
-	worker := func(int) error { return nil }
+	worker := func(context.Context, int) error { return nil }
 	hooks := garden.PersistentHooks[int]{
 		CommitPending: mockCommitPending,
 		CommitSuccess: mockCommitSuccess,
@@ -375,7 +375,7 @@ func TestInvalidConfiguration(t *testing.T) {
 
 func TestQueue_RateLimitHasNoInitialBurst(t *testing.T) {
 	var started atomic.Int64
-	q := garden.NewQueue(func(int) error {
+	q := garden.NewQueue(func(context.Context, int) error {
 		started.Add(1)
 		return nil
 	}, 8).WithRateLimit(10, time.Second)
@@ -400,9 +400,9 @@ func TestDrainAfterCloseWaitsForRunningItems(t *testing.T) {
 		Serve(context.Context)
 		DrainAndShutdown(context.Context) error
 	}
-	for name, create := range map[string]func(func(int) error) queue{
-		"queue": func(fn func(int) error) queue { return garden.NewQueue(fn, 1) },
-		"persistent queue": func(fn func(int) error) queue {
+	for name, create := range map[string]func(func(context.Context, int) error) queue{
+		"queue": func(fn func(context.Context, int) error) queue { return garden.NewQueue(fn, 1) },
+		"persistent queue": func(fn func(context.Context, int) error) queue {
 			q, err := garden.NewPersistentQueue(fn, 1, garden.PersistentHooks[int]{
 				CommitPending: mockCommitPending,
 				CommitSuccess: mockCommitSuccess,
@@ -416,7 +416,7 @@ func TestDrainAfterCloseWaitsForRunningItems(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			started := make(chan struct{})
 			release := make(chan struct{})
-			q := create(func(int) error {
+			q := create(func(context.Context, int) error {
 				close(started)
 				<-release
 				return nil

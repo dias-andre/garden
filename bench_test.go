@@ -12,7 +12,7 @@ import (
 func BenchmarkQueueMemory(b *testing.B) {
 	var processed atomic.Uint64
 
-	queue := garden.NewQueue[int](func(n int) error {
+	queue := garden.NewQueue[int](func(_ context.Context, n int) error {
 		processed.Add(1)
 		return nil
 	}, 10)
@@ -38,7 +38,7 @@ func BenchmarkQueueMemory(b *testing.B) {
 func BenchmarkQueueParallel(b *testing.B) {
 	var processed atomic.Uint64
 
-	queue := garden.NewQueue[int](func(n int) error {
+	queue := garden.NewQueue[int](func(_ context.Context, n int) error {
 		processed.Add(1)
 		return nil
 	}, 10)

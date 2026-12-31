@@ -182,7 +182,7 @@ type PersistentHooks[T any] struct {
 // PersistentHooks. The queue stores nothing by itself and never reads from the
 // store: load pending items in your own code and hand them to Restore.
 type PersistentQueue[T any] struct {
-	workerFn  func(T) error
+	workerFn  func(context.Context, T) error
 	source    *localSource[T]
 	scheduler *scheds.Scheduler[queueJob[T]]
 
@@ -192,7 +192,7 @@ type PersistentQueue[T any] struct {
 // NewPersistentQueue creates a queue which runs fn with count workers and records
 // the state of each item through h. It returns an error if count is not positive
 // or if CommitPending or CommitSuccess is nil. No worker starts before Serve.
-func NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
+func NewPersistentQueue[T any](fn func(context.Context, T) error, count int, h PersistentHooks[T]) (*PersistentQueue[T], error) {
 	if count <= 0 {
 		return nil, errors.New("count must be positive")
 	}
@@ -210,8 +210,8 @@ func NewPersistentQueue[T any](fn func(T) error, count int, h PersistentHooks[T]
 			fifo: fifo,
 		},
 		scheduler: &scheds.Scheduler[queueJob[T]]{
-			WorkerFn: func(job queueJob[T]) error {
-				return fn(job.item)
+			WorkerFn: func(ctx context.Context, job queueJob[T]) error {
+				return fn(ctx, job.item)
 			},
 			WorkerCount: count,
 		},
@@ -296,6 +296,7 @@ func (sq *PersistentQueue[T]) Shutdown(ctx context.Context) error {
 	case <-sq.wait():
 		return nil
 	case <-ctx.Done():
+		sq.scheduler.CancelWork()
 		return ctx.Err()
 	}
 }
@@ -310,15 +311,19 @@ func (sq *PersistentQueue[T]) DrainAndShutdown(ctx context.Context) error {
 	// a queue which is already closed may still have items running
 	closed := sq.source.enableDraining() != nil
 	// the source is closed on every path, which also releases the context
-	defer sq.source.close()
+	// defer sq.source.close()
 
 	select {
 	case <-sq.wait():
 		if closed || sq.source.abandoned() {
 			return ErrQueueClosed
 		}
+		sq.source.close()
 		return nil
 	case <-ctx.Done():
+		// the source is closed on every path, which also releases the context
+		sq.source.close()
+		sq.scheduler.CancelWork()
 		return ctx.Err()
 	}
 }

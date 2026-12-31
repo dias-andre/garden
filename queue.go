@@ -25,7 +25,7 @@ var (
 type (
 	// WorkerFn is the function type that processes items from queue.
 	// It should return an error if processing fails (which may trigger retries).
-	WorkerFn[T any]     func(item T) error
+	WorkerFn[T any]     func(context.Context, T) error
 	DeadLetterFn[T any] func(item T, err error, retries int)
 	BackoffFn           func(int) time.Duration
 )
@@ -54,10 +54,12 @@ type Queue[T any] struct {
 
 	internalCtx       context.Context
 	internalCtxCancel context.CancelFunc
+	workCtx           context.Context
+	workCancel        context.CancelFunc
 
 	jobs        []queueJob[T]
 	pendingJobs atomic.Int64
-	workerFn    func(item T) error
+	workerFn    func(context.Context, T) error
 	workerCount int
 
 	retriesEnabled bool
@@ -129,7 +131,12 @@ func (q *Queue[T]) popJob() (queueJob[T], bool) {
 }
 
 func (q *Queue[T]) processJob(job queueJob[T]) {
-	err := q.workerFn(job.item)
+	err := q.workerFn(q.workCtx, job.item)
+
+	if err != nil && q.workCtx.Err() != nil {
+		return
+	}
+
 	if err != nil {
 		if job.attempts < q.maxRetries && q.retriesEnabled {
 			backoff := time.Duration(0)
@@ -208,6 +215,12 @@ func (q *Queue[T]) startDispatcher(ctx context.Context) {
 			}
 		}
 	})
+}
+
+func (q *Queue[T]) cancelWork() {
+	if q.workCancel != nil {
+		q.workCancel()
+	}
 }
 
 // NewQueue creates a new worker pool with the given worker function and worker count.
@@ -347,6 +360,7 @@ func (q *Queue[T]) Serve(ctx context.Context) {
 	q.mu.Lock()
 	q.internalCtx = newCtx
 	q.internalCtxCancel = newCancel
+	q.workCtx, q.workCancel = context.WithCancel(context.WithoutCancel(q.internalCtx))
 	q.mu.Unlock()
 	// wakes the dispatcher when ctx is cancelled
 	context.AfterFunc(newCtx, q.Close)
@@ -382,6 +396,7 @@ func (q *Queue[T]) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		q.cancelWork()
 		return ctx.Err()
 	}
 }
@@ -413,7 +428,7 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 	q.mu.Unlock()
 
 	// the queue is closed on every path, which also releases the context
-	defer q.Close()
+	// defer q.Close()
 
 	done := make(chan struct{})
 	go func() {
@@ -427,8 +442,12 @@ func (q *Queue[T]) DrainAndShutdown(ctx context.Context) error {
 		if closed || (q.isStopped() && q.pendingJobs.Load() > 0) {
 			return ErrQueueClosed
 		}
+		q.Close()
 		return nil
 	case <-ctx.Done():
+		// the queue is closed on every path, which also releases the context
+		q.Close()
+		q.cancelWork()
 		return ctx.Err()
 	}
 }
