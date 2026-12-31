@@ -444,3 +444,60 @@ func TestDrainAfterCloseWaitsForRunningItems(t *testing.T) {
 		})
 	}
 }
+
+// Pop blocks until there is an item, and gives up once no item can come.
+func TestQueue_PopBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		unlock func(*garden.Queue[int])
+		ok     bool
+	}{
+		{name: "push", unlock: func(q *garden.Queue[int]) { _ = q.Push(1) }, ok: true},
+		{name: "close", unlock: func(q *garden.Queue[int]) { q.Close() }},
+		{name: "drain", unlock: func(q *garden.Queue[int]) { _ = q.DrainAndShutdown(context.Background()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := garden.NewQueue(func(context.Context, int) error { return nil }, 1)
+			popped := make(chan bool, 1)
+			go func() {
+				_, ok := q.Pop()
+				popped <- ok
+			}()
+			select {
+			case <-popped:
+				t.Fatal("Pop returned from an empty queue")
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			tc.unlock(q)
+			select {
+			case ok := <-popped:
+				if ok != tc.ok {
+					t.Errorf("ok=%v, want %v", ok, tc.ok)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Pop is still blocked")
+			}
+		})
+	}
+}
+
+func TestQueue_ClosedQueueRunsNothing(t *testing.T) {
+	var runs atomic.Int64
+	q := garden.NewQueue(func(context.Context, int) error {
+		runs.Add(1)
+		return nil
+	}, 2)
+	_ = q.Push(1)
+	q.Close()
+	if _, ok := q.Pop(); ok {
+		t.Error("Pop returned an item from a closed queue")
+	}
+	q.Serve(t.Context())
+	if err := q.Shutdown(t.Context()); err != nil {
+		t.Fatalf("shutdown err: %v", err)
+	}
+	if runs.Load() != 0 {
+		t.Errorf("runs=%d, want 0", runs.Load())
+	}
+}
